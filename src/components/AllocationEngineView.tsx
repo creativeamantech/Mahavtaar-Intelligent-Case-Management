@@ -9,10 +9,13 @@ import {
   Upload,
   ClipboardPaste,
   GitBranch,
+  Search,
+  X,
 } from 'lucide-react';
 import { apiFetch, downloadWithAuth } from '../lib/api';
 import { formatIstDateTime, formatNumber, formatPaise } from '../lib/format';
-import type { ClientRecord } from '../types';
+import type { AllocationRemainderRule, ClientRecord } from '../types';
+import { ConfirmActionModal } from './ConfirmActionModal';
 
 interface AllocationEngineViewProps {
   clients: ClientRecord[];
@@ -79,27 +82,57 @@ export const AllocationEngineView: React.FC<AllocationEngineViewProps> = ({
   );
 
   // Selection criteria
-  const [usePreselected, setUsePreselected] = useState<boolean>(preselectedCaseIds.length > 0);
+  const [selectionMode, setSelectionMode] = useState<'FILTERS' | 'PRESELECTED' | 'AGREEMENTS'>(
+    preselectedCaseIds.length > 0 ? 'PRESELECTED' : 'FILTERS'
+  );
+  const [pastedAgreementIds, setPastedAgreementIds] = useState('');
   const [assignedState, setAssignedState] = useState('UNASSIGNED');
   const [bucketFilter, setBucketFilter] = useState('');
   const [cityFilter, setCityFilter] = useState('');
   const [minPos, setMinPos] = useState('');
   const [maxPos, setMaxPos] = useState('');
+  const [minEmi, setMinEmi] = useState('');
+  const [maxEmi, setMaxEmi] = useState('');
+  const [minForeclosure, setMinForeclosure] = useState('');
+  const [maxForeclosure, setMaxForeclosure] = useState('');
   const [minAge, setMinAge] = useState('');
   const [maxAge, setMaxAge] = useState('');
+  const [previousOwnerId, setPreviousOwnerId] = useState('');
+  const [releaseReason, setReleaseReason] = useState('');
+  const [releaseDateFrom, setReleaseDateFrom] = useState('');
+  const [releaseDateTo, setReleaseDateTo] = useState('');
+  const [excludeSearch, setExcludeSearch] = useState('');
   const [excludedIds, setExcludedIds] = useState<number[]>([]);
+  const [filtersMeta, setFiltersMeta] = useState<{
+    buckets: string[];
+    cities: string[];
+    previousExecutives: Array<{ id: number; name: string }>;
+    releaseReasons: string[];
+  }>({ buckets: [], cities: [], previousExecutives: [], releaseReasons: [] });
   const [selectionSummary, setSelectionSummary] = useState<{
     selectedCount: number;
     totalPosPaise: number;
-    sampleCases: Array<{ id: number; agreement_id: string; customer_name: string; city: string; bucket: string; principal_outstanding_paise: number }>;
+    sampleCases: Array<{
+      id: number;
+      agreement_id: string;
+      customer_name: string;
+      city: string;
+      bucket: string;
+      principal_outstanding_paise: number;
+    }>;
   } | null>(null);
 
-  // Executives & Method Config
+  // Executives & Executive Filter Controls
   const [executives, setExecutives] = useState<ExecItem[]>([]);
   const [selectedExecIds, setSelectedExecIds] = useState<number[]>([]);
+  const [execCityFilter, setExecCityFilter] = useState('');
+  const [execOnlyCapacity, setExecOnlyCapacity] = useState(false);
+
+  // Method Config
   const [method, setMethod] = useState<MethodCode>('EQUAL');
   const [allowReassign, setAllowReassign] = useState(false);
   const [overrideCapacity, setOverrideCapacity] = useState(false);
+  const [remainderRule, setRemainderRule] = useState<AllocationRemainderRule>('LARGEST_REMAINDER');
 
   // Method-specific controls
   const [startExecId, setStartExecId] = useState<number>(0);
@@ -111,17 +144,36 @@ export const AllocationEngineView: React.FC<AllocationEngineViewProps> = ({
   const [lmuMode, setLmuMode] = useState<'QUANTILE' | 'VALUE_RANGE'>('QUANTILE');
   const [lmuLowerMax, setLmuLowerMax] = useState('50000');
   const [lmuMiddleMax, setLmuMiddleMax] = useState('150000');
+  const [tierExecutives, setTierExecutives] = useState<{
+    LOWER: number[];
+    MIDDLE: number[];
+    UPPER: number[];
+  }>({ LOWER: [], MIDDLE: [], UPPER: [] });
   const [balanceMode, setBalanceMode] = useState<'BATCH_ONLY' | 'TOTAL_WORKLOAD'>('TOTAL_WORKLOAD');
   const [seedInput, setSeedInput] = useState('');
   const [respectCapacityInShuffle, setRespectCapacityInShuffle] = useState(true);
+  const [cityMode, setCityMode] = useState<'EQUAL' | 'WEIGHTED'>('EQUAL');
+  const [cityRules, setCityRules] = useState<Record<string, number[]>>({});
+  const [cityWeights, setCityWeights] = useState<Record<string, Record<number, number>>>({});
   const [allowCityFallback, setAllowCityFallback] = useState(false);
+  const [bucketMode, setBucketMode] = useState<'EQUAL' | 'WEIGHTED'>('EQUAL');
+  const [bucketRules, setBucketRules] = useState<Record<string, number[]>>({});
+  const [bucketWeights, setBucketWeights] = useState<Record<string, Record<number, number>>>({});
+  const [allowBucketFallback, setAllowBucketFallback] = useState(false);
   const [hybridInner, setHybridInner] = useState<'POS_BALANCED' | 'EQUAL' | 'WEIGHTED' | 'ROUND_ROBIN'>('POS_BALANCED');
   const [hybridBucket, setHybridBucket] = useState(true);
   const [hybridCity, setHybridCity] = useState(true);
   const [hybridCap, setHybridCap] = useState(true);
+  const [hybridRemainderFallback, setHybridRemainderFallback] = useState<'ROUND_ROBIN' | 'NONE'>('ROUND_ROBIN');
 
   // Preview & Commit State
   const [preview, setPreview] = useState<Record<string, unknown> | null>(null);
+  const [confirmCommitToken, setConfirmCommitToken] = useState<{
+    token: string;
+    count: number;
+    posPaise: number;
+    label: string;
+  } | null>(null);
   const [commitSuccess, setCommitSuccess] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -130,9 +182,22 @@ export const AllocationEngineView: React.FC<AllocationEngineViewProps> = ({
   const [strategies, setStrategies] = useState<Array<Record<string, unknown>>>([]);
   const [strategyName, setStrategyName] = useState('');
   const [batches, setBatches] = useState<Array<Record<string, unknown>>>([]);
+  const [batchDetail, setBatchDetail] = useState<{
+    batch: Record<string, unknown>;
+    items: Array<Record<string, unknown>>;
+    executives: Array<Record<string, unknown>>;
+  } | null>(null);
 
   // Bulk Excel / Paste State
   const [bulkFile, setBulkFile] = useState<File | null>(null);
+  const [bulkParsed, setBulkParsed] = useState<{
+    headers: string[];
+    sampleRows: Array<Record<string, unknown>>;
+    totalRows: number;
+    agreementCol: string;
+    executiveCol: string;
+    ambiguous: boolean;
+  } | null>(null);
   const [pasteText, setPasteText] = useState('');
   const [bulkAllowReassign, setBulkAllowReassign] = useState(false);
   const [bulkDefaultExecId, setBulkDefaultExecId] = useState<number>(0);
@@ -145,16 +210,17 @@ export const AllocationEngineView: React.FC<AllocationEngineViewProps> = ({
   }, [preselectedClientId, selectedClientId, clients]);
 
   useEffect(() => {
-    setUsePreselected(preselectedCaseIds.length > 0);
+    if (preselectedCaseIds.length > 0) setSelectionMode('PRESELECTED');
   }, [preselectedCaseIds]);
 
   const loadMeta = async () => {
     if (!clientId) return;
     try {
-      const [execRes, stratRes, batchRes] = await Promise.all([
+      const [execRes, stratRes, batchRes, metaRes] = await Promise.all([
         apiFetch<{ executives: ExecItem[] }>(`/api/v1/users/executives?clientId=${clientId}`),
         apiFetch<{ strategies: Array<Record<string, unknown>> }>('/api/v1/allocations/strategies'),
         apiFetch<{ batches: Array<Record<string, unknown>> }>('/api/v1/allocations/batches'),
+        apiFetch<typeof filtersMeta>(`/api/v1/allocations/filters-meta?clientId=${clientId}`),
       ]);
       setExecutives(execRes.executives);
       setSelectedExecIds(execRes.executives.map((e) => e.id));
@@ -173,6 +239,7 @@ export const AllocationEngineView: React.FC<AllocationEngineViewProps> = ({
       setWeights(initWeights);
       setStrategies(stratRes.strategies);
       setBatches(batchRes.batches);
+      setFiltersMeta(metaRes);
     } catch {
       // ignore
     }
@@ -183,8 +250,15 @@ export const AllocationEngineView: React.FC<AllocationEngineViewProps> = ({
   }, [clientId]);
 
   const buildSelectionPayload = () => {
-    if (usePreselected && preselectedCaseIds.length > 0) {
+    if (selectionMode === 'PRESELECTED' && preselectedCaseIds.length > 0) {
       return { caseIds: preselectedCaseIds, excludeCaseIds: excludedIds };
+    }
+    if (selectionMode === 'AGREEMENTS') {
+      const ids = pastedAgreementIds
+        .split(/[\s,;]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      return { agreementIds: ids.length > 0 ? ids : ['__NONE__'], excludeCaseIds: excludedIds };
     }
     return {
       excludeCaseIds: excludedIds,
@@ -194,8 +268,16 @@ export const AllocationEngineView: React.FC<AllocationEngineViewProps> = ({
         city: cityFilter || undefined,
         minPos: minPos ? Number(minPos) : undefined,
         maxPos: maxPos ? Number(maxPos) : undefined,
+        minEmi: minEmi ? Number(minEmi) : undefined,
+        maxEmi: maxEmi ? Number(maxEmi) : undefined,
+        minForeclosure: minForeclosure ? Number(minForeclosure) : undefined,
+        maxForeclosure: maxForeclosure ? Number(maxForeclosure) : undefined,
         minAge: minAge ? Number(minAge) : undefined,
         maxAge: maxAge ? Number(maxAge) : undefined,
+        previousOwnerId: previousOwnerId ? Number(previousOwnerId) : undefined,
+        releaseReason: releaseReason || undefined,
+        releaseDateFrom: releaseDateFrom || undefined,
+        releaseDateTo: releaseDateTo || undefined,
       },
     };
   };
@@ -205,7 +287,11 @@ export const AllocationEngineView: React.FC<AllocationEngineViewProps> = ({
     try {
       const res = await apiFetch<typeof selectionSummary>('/api/v1/allocations/select-summary', {
         method: 'POST',
-        body: JSON.stringify({ clientId, selection: buildSelectionPayload() }),
+        body: JSON.stringify({
+          clientId,
+          selection: buildSelectionPayload(),
+          excludeSearch: excludeSearch.trim() || undefined,
+        }),
       });
       setSelectionSummary(res);
     } catch {
@@ -216,11 +302,34 @@ export const AllocationEngineView: React.FC<AllocationEngineViewProps> = ({
   useEffect(() => {
     refreshSelectionSummary();
     setPreview(null);
-  }, [clientId, usePreselected, preselectedCaseIds, assignedState, bucketFilter, cityFilter, minPos, maxPos, minAge, maxAge, excludedIds]);
+  }, [
+    clientId,
+    selectionMode,
+    pastedAgreementIds,
+    preselectedCaseIds,
+    assignedState,
+    bucketFilter,
+    cityFilter,
+    minPos,
+    maxPos,
+    minEmi,
+    maxEmi,
+    minForeclosure,
+    maxForeclosure,
+    minAge,
+    maxAge,
+    previousOwnerId,
+    releaseReason,
+    releaseDateFrom,
+    releaseDateTo,
+    excludedIds,
+    excludeSearch,
+  ]);
 
   const buildConfigPayload = () => ({
     allowReassign,
     overrideCapacity,
+    remainderRule,
     startExecutiveId: startExecId || undefined,
     ratios,
     weights,
@@ -230,15 +339,28 @@ export const AllocationEngineView: React.FC<AllocationEngineViewProps> = ({
     lmuMode,
     lmuLowerMax: Number(lmuLowerMax || 50000),
     lmuMiddleMax: Number(lmuMiddleMax || 150000),
+    tierExecutives: {
+      LOWER: tierExecutives.LOWER.length > 0 ? tierExecutives.LOWER : undefined,
+      MIDDLE: tierExecutives.MIDDLE.length > 0 ? tierExecutives.MIDDLE : undefined,
+      UPPER: tierExecutives.UPPER.length > 0 ? tierExecutives.UPPER : undefined,
+    },
     balanceMode,
     seed: seedInput.trim() || undefined,
     respectCapacityInShuffle,
+    cityMode,
+    cityRules: Object.keys(cityRules).length > 0 ? cityRules : undefined,
+    cityWeights: Object.keys(cityWeights).length > 0 ? cityWeights : undefined,
     allowCityFallback,
+    bucketMode,
+    bucketRules: Object.keys(bucketRules).length > 0 ? bucketRules : undefined,
+    bucketWeights: Object.keys(bucketWeights).length > 0 ? bucketWeights : undefined,
+    allowBucketFallback,
     hybridStages: {
       groupByBucket: hybridBucket,
       respectCityEligibility: hybridCity,
       innerMethod: hybridInner,
       respectCapacity: hybridCap,
+      remainderFallback: hybridRemainderFallback,
     },
   });
 
@@ -276,12 +398,18 @@ export const AllocationEngineView: React.FC<AllocationEngineViewProps> = ({
           body: JSON.stringify({ previewToken: token }),
         }
       );
+      setConfirmCommitToken(null);
       setPreview(null);
       setBulkValidation(null);
+      setBulkParsed(null);
+      setBulkFile(null);
       setCommitSuccess(
         `Committed Batch #${res.batchId}: ${formatNumber(res.totalCases)} case(s), ${formatPaise(res.totalPosPaise)} POS assigned atomically.`
       );
-      if (usePreselected) onClearPreselection();
+      if (selectionMode === 'PRESELECTED') {
+        setSelectionMode('FILTERS');
+        onClearPreselection();
+      }
       await loadMeta();
       await refreshSelectionSummary();
       onAllocationCommitted();
@@ -316,12 +444,62 @@ export const AllocationEngineView: React.FC<AllocationEngineViewProps> = ({
     setMethod(s.method as MethodCode);
     setAllowReassign(Boolean(cfg.allowReassign));
     setOverrideCapacity(Boolean(cfg.overrideCapacity));
+    if (cfg.remainderRule) setRemainderRule(cfg.remainderRule as AllocationRemainderRule);
     if (cfg.ratios) setRatios(cfg.ratios as Record<number, number>);
     if (cfg.weights) setWeights(cfg.weights as Record<number, number>);
     if (cfg.lmuMetric) setLmuMetric(cfg.lmuMetric as typeof lmuMetric);
     if (cfg.lmuMode) setLmuMode(cfg.lmuMode as typeof lmuMode);
+    if (cfg.tierExecutives) {
+      const te = cfg.tierExecutives as { LOWER?: number[]; MIDDLE?: number[]; UPPER?: number[] };
+      setTierExecutives({
+        LOWER: te.LOWER || [],
+        MIDDLE: te.MIDDLE || [],
+        UPPER: te.UPPER || [],
+      });
+    }
     if (cfg.balanceMode) setBalanceMode(cfg.balanceMode as typeof balanceMode);
+    if (cfg.cityMode) setCityMode(cfg.cityMode as 'EQUAL' | 'WEIGHTED');
+    if (cfg.cityRules) setCityRules(cfg.cityRules as Record<string, number[]>);
+    if (cfg.cityWeights) setCityWeights(cfg.cityWeights as Record<string, Record<number, number>>);
+    if (cfg.allowCityFallback !== undefined) setAllowCityFallback(Boolean(cfg.allowCityFallback));
+    if (cfg.bucketMode) setBucketMode(cfg.bucketMode as 'EQUAL' | 'WEIGHTED');
+    if (cfg.bucketRules) setBucketRules(cfg.bucketRules as Record<string, number[]>);
+    if (cfg.bucketWeights) setBucketWeights(cfg.bucketWeights as Record<string, Record<number, number>>);
+    if (cfg.allowBucketFallback !== undefined) setAllowBucketFallback(Boolean(cfg.allowBucketFallback));
     setPreview(null);
+  };
+
+  const handleBulkFileChange = async (fileObj: File | null) => {
+    setBulkFile(fileObj);
+    setBulkParsed(null);
+    setBulkValidation(null);
+    if (!fileObj || !clientId) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const fd = new FormData();
+      fd.append('clientId', String(clientId));
+      fd.append('file', fileObj);
+      const parsed = await apiFetch<{
+        headers: string[];
+        sampleRows: Array<Record<string, unknown>>;
+        totalRows: number;
+        suggestedMapping: { agreementCol: string; executiveCol: string };
+        ambiguous: boolean;
+      }>('/api/v1/allocations/bulk-parse', { method: 'POST', body: fd });
+      setBulkParsed({
+        headers: parsed.headers,
+        sampleRows: parsed.sampleRows,
+        totalRows: parsed.totalRows,
+        agreementCol: parsed.suggestedMapping.agreementCol,
+        executiveCol: parsed.suggestedMapping.executiveCol,
+        ambiguous: parsed.ambiguous,
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to parse uploaded spreadsheet.');
+    } finally {
+      setBusy(false);
+    }
   };
 
   const handleBulkValidate = async (mode: 'EXCEL' | 'PASTE', stripInvalid = false) => {
@@ -337,6 +515,8 @@ export const AllocationEngineView: React.FC<AllocationEngineViewProps> = ({
         fd.append('mode', 'EXCEL');
         fd.append('allowReassign', String(bulkAllowReassign));
         fd.append('stripInvalid', String(stripInvalid));
+        if (bulkParsed?.agreementCol) fd.append('agreementCol', bulkParsed.agreementCol);
+        if (bulkParsed?.executiveCol) fd.append('executiveCol', bulkParsed.executiveCol);
         fd.append('file', bulkFile);
         res = await apiFetch('/api/v1/allocations/bulk-validate', { method: 'POST', body: fd });
       } else {
@@ -360,7 +540,27 @@ export const AllocationEngineView: React.FC<AllocationEngineViewProps> = ({
     }
   };
 
+  const openBatchDetail = async (id: number) => {
+    try {
+      const res = await apiFetch<NonNullable<typeof batchDetail>>(`/api/v1/allocations/batches/${id}`);
+      setBatchDetail(res);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load batch detail.');
+    }
+  };
+
+  const filteredExecutives = executives.filter((ex) => {
+    if (execCityFilter && ex.eligible_cities.length > 0 && !ex.eligible_cities.includes(execCityFilter)) {
+      return false;
+    }
+    if (execOnlyCapacity && ex.active_cases >= ex.max_active_cases) {
+      return false;
+    }
+    return true;
+  });
+
   const ratioTotal = selectedExecIds.reduce((acc, id) => acc + Number(ratios[id] || 0), 0);
+  const showsRemainderRule = ['EQUAL', 'ABC_RATIO', 'WEIGHTED', 'CUSTOM'].includes(method);
 
   return (
     <div className="space-y-6">
@@ -369,7 +569,7 @@ export const AllocationEngineView: React.FC<AllocationEngineViewProps> = ({
         <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg text-xs font-medium self-start">
           <button
             onClick={() => setTab('SMART')}
-            className={`px-3 py-1.5 rounded-md flex items-center gap-1.5 cursor-pointer ${
+            className={`px-3 py-1.5 rounded-md flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
               tab === 'SMART' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
             }`}
           >
@@ -378,7 +578,7 @@ export const AllocationEngineView: React.FC<AllocationEngineViewProps> = ({
           </button>
           <button
             onClick={() => setTab('EXCEL')}
-            className={`px-3 py-1.5 rounded-md flex items-center gap-1.5 cursor-pointer ${
+            className={`px-3 py-1.5 rounded-md flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
               tab === 'EXCEL' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
             }`}
           >
@@ -387,7 +587,7 @@ export const AllocationEngineView: React.FC<AllocationEngineViewProps> = ({
           </button>
           <button
             onClick={() => setTab('PASTE')}
-            className={`px-3 py-1.5 rounded-md flex items-center gap-1.5 cursor-pointer ${
+            className={`px-3 py-1.5 rounded-md flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
               tab === 'PASTE' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
             }`}
           >
@@ -432,24 +632,58 @@ export const AllocationEngineView: React.FC<AllocationEngineViewProps> = ({
           <div className="xl:col-span-7 space-y-5">
             {/* A. Case Selection */}
             <div className="bg-white border border-slate-200 rounded-lg p-4 space-y-3">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between flex-wrap gap-2">
                 <h3 className="text-sm font-semibold text-slate-900">A. Case Selection Pool</h3>
-                {selectionSummary && (
-                  <span className="text-xs font-mono text-blue-800 font-semibold">
-                    {formatNumber(selectionSummary.selectedCount)} cases ·{' '}
-                    {formatPaise(selectionSummary.totalPosPaise)} POS
-                  </span>
-                )}
+                <div className="flex items-center gap-3">
+                  <div className="flex items-center gap-1 p-0.5 bg-slate-100 rounded text-[11px] font-medium">
+                    <button
+                      type="button"
+                      onClick={() => setSelectionMode('FILTERS')}
+                      className={`px-2 py-1 rounded cursor-pointer ${
+                        selectionMode === 'FILTERS' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'
+                      }`}
+                    >
+                      Filter Rules
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSelectionMode('AGREEMENTS')}
+                      className={`px-2 py-1 rounded cursor-pointer ${
+                        selectionMode === 'AGREEMENTS' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'
+                      }`}
+                    >
+                      Paste Agreement IDs
+                    </button>
+                    {preselectedCaseIds.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setSelectionMode('PRESELECTED')}
+                        className={`px-2 py-1 rounded cursor-pointer ${
+                          selectionMode === 'PRESELECTED' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'
+                        }`}
+                      >
+                        Register ({preselectedCaseIds.length})
+                      </button>
+                    )}
+                  </div>
+                  {selectionSummary && (
+                    <span className="text-xs font-mono text-blue-800 font-semibold">
+                      {formatNumber(selectionSummary.selectedCount)} cases ·{' '}
+                      {formatPaise(selectionSummary.totalPosPaise)} POS
+                    </span>
+                  )}
+                </div>
               </div>
 
-              {usePreselected ? (
+              {selectionMode === 'PRESELECTED' ? (
                 <div className="p-3 bg-blue-50 border border-blue-200 rounded-md flex items-center justify-between text-xs">
                   <span className="text-blue-900">
                     Using <strong>{preselectedCaseIds.length}</strong> case(s) manually selected from Case Register.
                   </span>
                   <button
+                    type="button"
                     onClick={() => {
-                      setUsePreselected(false);
+                      setSelectionMode('FILTERS');
                       onClearPreselection();
                     }}
                     className="text-blue-700 underline cursor-pointer"
@@ -457,8 +691,21 @@ export const AllocationEngineView: React.FC<AllocationEngineViewProps> = ({
                     Switch to Filter Mode
                   </button>
                 </div>
+              ) : selectionMode === 'AGREEMENTS' ? (
+                <div className="space-y-1.5 text-xs">
+                  <label className="block text-slate-600">
+                    Paste Agreement IDs (one per line, comma, or whitespace separated)
+                  </label>
+                  <textarea
+                    rows={4}
+                    value={pastedAgreementIds}
+                    onChange={(e) => setPastedAgreementIds(e.target.value)}
+                    placeholder="AGR187329800, AGR187329801..."
+                    className="w-full px-3 py-2 font-mono border border-slate-300 rounded-md"
+                  />
+                </div>
               ) : (
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
                   <div>
                     <label className="block text-slate-600 mb-1">Pool Scope</label>
                     <select
@@ -473,24 +720,49 @@ export const AllocationEngineView: React.FC<AllocationEngineViewProps> = ({
                     </select>
                   </div>
                   <div>
-                    <label className="block text-slate-600 mb-1">Bucket (optional)</label>
-                    <input
-                      type="text"
-                      placeholder="e.g. B1, B3"
+                    <label className="block text-slate-600 mb-1">Bucket</label>
+                    <select
                       value={bucketFilter}
                       onChange={(e) => setBucketFilter(e.target.value)}
-                      className="w-full px-2.5 py-1.5 border border-slate-300 rounded-md"
-                    />
+                      className="w-full px-2.5 py-1.5 border border-slate-300 rounded-md bg-white"
+                    >
+                      <option value="">All Buckets</option>
+                      {filtersMeta.buckets.map((b) => (
+                        <option key={b} value={b}>
+                          {b}
+                        </option>
+                      ))}
+                    </select>
                   </div>
                   <div>
-                    <label className="block text-slate-600 mb-1">City (optional)</label>
-                    <input
-                      type="text"
-                      placeholder="e.g. Indore"
+                    <label className="block text-slate-600 mb-1">City</label>
+                    <select
                       value={cityFilter}
                       onChange={(e) => setCityFilter(e.target.value)}
-                      className="w-full px-2.5 py-1.5 border border-slate-300 rounded-md"
-                    />
+                      className="w-full px-2.5 py-1.5 border border-slate-300 rounded-md bg-white"
+                    >
+                      <option value="">All Cities</option>
+                      {filtersMeta.cities.map((c) => (
+                        <option key={c} value={c}>
+                          {c}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-slate-600 mb-1">Previous Executive</label>
+                    <select
+                      value={previousOwnerId}
+                      onChange={(e) => setPreviousOwnerId(e.target.value)}
+                      className="w-full px-2.5 py-1.5 border border-slate-300 rounded-md bg-white"
+                    >
+                      <option value="">Any Previous Owner</option>
+                      {filtersMeta.previousExecutives.map((ex) => (
+                        <option key={ex.id} value={ex.id}>
+                          {ex.name}
+                        </option>
+                      ))}
+                    </select>
                   </div>
                   <div>
                     <label className="block text-slate-600 mb-1">Min POS (INR)</label>
@@ -509,6 +781,46 @@ export const AllocationEngineView: React.FC<AllocationEngineViewProps> = ({
                       placeholder="Any"
                       value={maxPos}
                       onChange={(e) => setMaxPos(e.target.value)}
+                      className="w-full px-2.5 py-1.5 border border-slate-300 rounded-md font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-slate-600 mb-1">Min EMI (INR)</label>
+                    <input
+                      type="number"
+                      placeholder="0"
+                      value={minEmi}
+                      onChange={(e) => setMinEmi(e.target.value)}
+                      className="w-full px-2.5 py-1.5 border border-slate-300 rounded-md font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-slate-600 mb-1">Max EMI (INR)</label>
+                    <input
+                      type="number"
+                      placeholder="Any"
+                      value={maxEmi}
+                      onChange={(e) => setMaxEmi(e.target.value)}
+                      className="w-full px-2.5 py-1.5 border border-slate-300 rounded-md font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-slate-600 mb-1">Min Foreclosure</label>
+                    <input
+                      type="number"
+                      placeholder="0"
+                      value={minForeclosure}
+                      onChange={(e) => setMinForeclosure(e.target.value)}
+                      className="w-full px-2.5 py-1.5 border border-slate-300 rounded-md font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-slate-600 mb-1">Max Foreclosure</label>
+                    <input
+                      type="number"
+                      placeholder="Any"
+                      value={maxForeclosure}
+                      onChange={(e) => setMaxForeclosure(e.target.value)}
                       className="w-full px-2.5 py-1.5 border border-slate-300 rounded-md font-mono"
                     />
                   </div>
@@ -532,16 +844,62 @@ export const AllocationEngineView: React.FC<AllocationEngineViewProps> = ({
                       />
                     </div>
                   </div>
+                  <div>
+                    <label className="block text-slate-600 mb-1">Release Reason</label>
+                    <select
+                      value={releaseReason}
+                      onChange={(e) => setReleaseReason(e.target.value)}
+                      className="w-full px-2.5 py-1.5 border border-slate-300 rounded-md bg-white"
+                    >
+                      <option value="">All Reasons</option>
+                      {filtersMeta.releaseReasons.map((rr) => (
+                        <option key={rr} value={rr}>
+                          {rr}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-slate-600 mb-1">Release From</label>
+                    <input
+                      type="date"
+                      value={releaseDateFrom}
+                      onChange={(e) => setReleaseDateFrom(e.target.value)}
+                      className="w-full px-2 py-1.5 border border-slate-300 rounded-md font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-slate-600 mb-1">Release To</label>
+                    <input
+                      type="date"
+                      value={releaseDateTo}
+                      onChange={(e) => setReleaseDateTo(e.target.value)}
+                      className="w-full px-2 py-1.5 border border-slate-300 rounded-md font-mono"
+                    />
+                  </div>
                 </div>
               )}
 
-              {selectionSummary && selectionSummary.sampleCases.length > 0 && (
-                <div className="pt-2 border-t border-slate-100">
-                  <div className="text-[11px] text-slate-500 mb-1.5">
-                    Click any Agreement ID below to manually exclude from batch ({excludedIds.length} excluded):
+              {/* Searchable Manual Exclusion Picker */}
+              {selectionSummary && (selectionSummary.sampleCases.length > 0 || excludedIds.length > 0 || excludeSearch) && (
+                <div className="pt-3 border-t border-slate-100 space-y-2">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div className="text-[11px] text-slate-500">
+                      Search &amp; click any Agreement ID to manually exclude ({excludedIds.length} excluded):
+                    </div>
+                    <div className="relative">
+                      <Search className="w-3 h-3 text-slate-400 absolute left-2 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="text"
+                        value={excludeSearch}
+                        onChange={(e) => setExcludeSearch(e.target.value)}
+                        placeholder="Filter pool by agreement/name..."
+                        className="pl-6 pr-2 py-1 text-[11px] border border-slate-300 rounded bg-white w-52"
+                      />
+                    </div>
                   </div>
-                  <div className="flex flex-wrap gap-1.5 max-h-20 overflow-y-auto">
-                    {selectionSummary.sampleCases.slice(0, 18).map((c) => (
+                  <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto">
+                    {selectionSummary.sampleCases.slice(0, 30).map((c) => (
                       <button
                         key={c.id}
                         type="button"
@@ -558,7 +916,7 @@ export const AllocationEngineView: React.FC<AllocationEngineViewProps> = ({
                         onClick={() => setExcludedIds([])}
                         className="px-2 py-0.5 text-[11px] text-blue-700 underline cursor-pointer"
                       >
-                        Restore Excluded
+                        Restore Excluded ({excludedIds.length})
                       </button>
                     )}
                   </div>
@@ -566,19 +924,44 @@ export const AllocationEngineView: React.FC<AllocationEngineViewProps> = ({
               )}
             </div>
 
-            {/* B. Executive Selection */}
+            {/* B. Executive Selection + Filters */}
             <div className="bg-white border border-slate-200 rounded-lg p-4 space-y-3">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3 className="text-sm font-semibold text-slate-900">
                   B. Eligible Executives ({selectedExecIds.length} selected)
                 </h3>
-                <div className="flex items-center gap-2 text-xs">
+                <div className="flex items-center gap-2 text-xs flex-wrap">
+                  <select
+                    value={execCityFilter}
+                    onChange={(e) => setExecCityFilter(e.target.value)}
+                    aria-label="Filter executives by eligible city"
+                    className="px-2 py-1 border border-slate-300 rounded bg-white text-xs"
+                  >
+                    <option value="">All Cities</option>
+                    {filtersMeta.cities.map((c) => (
+                      <option key={c} value={c}>
+                        Eligible: {c}
+                      </option>
+                    ))}
+                  </select>
+                  <label className="flex items-center gap-1 cursor-pointer text-slate-700">
+                    <input
+                      type="checkbox"
+                      checked={execOnlyCapacity}
+                      onChange={(e) => setExecOnlyCapacity(e.target.checked)}
+                    />
+                    <span>Available Capacity Only</span>
+                  </label>
                   <button
                     type="button"
-                    onClick={() => setSelectedExecIds(executives.map((e) => e.id))}
+                    onClick={() =>
+                      setSelectedExecIds((prev) =>
+                        Array.from(new Set([...prev, ...filteredExecutives.map((e) => e.id)]))
+                      )
+                    }
                     className="text-blue-700 hover:underline cursor-pointer"
                   >
-                    Select All
+                    Select Visible
                   </button>
                   <span className="text-slate-300">|</span>
                   <button
@@ -591,13 +974,13 @@ export const AllocationEngineView: React.FC<AllocationEngineViewProps> = ({
                 </div>
               </div>
 
-              {executives.length === 0 ? (
+              {filteredExecutives.length === 0 ? (
                 <div className="text-xs text-slate-500 py-3">
-                  No active employees authorized for this client. Add or authorize employees in Clients &amp; Team.
+                  No active employees match the active filters for this client.
                 </div>
               ) : (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-56 overflow-y-auto">
-                  {executives.map((ex) => {
+                  {filteredExecutives.map((ex) => {
                     const checked = selectedExecIds.includes(ex.id);
                     return (
                       <label
@@ -675,6 +1058,22 @@ export const AllocationEngineView: React.FC<AllocationEngineViewProps> = ({
                   ))}
                 </select>
               </div>
+
+              {showsRemainderRule && (
+                <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <label className="font-medium text-slate-700">Remainder Distribution Rule</label>
+                  <select
+                    value={remainderRule}
+                    onChange={(e) => setRemainderRule(e.target.value as AllocationRemainderRule)}
+                    className="px-2.5 py-1.5 border border-slate-300 rounded-md bg-white"
+                  >
+                    <option value="LARGEST_REMAINDER">Largest Fractional Remainder</option>
+                    <option value="ROUND_ROBIN">Sequential Round-Robin</option>
+                    <option value="FIRST_EXEC">First Eligible Executive</option>
+                    <option value="HIGHEST_WEIGHT">Highest Weight / Ratio Share</option>
+                  </select>
+                </div>
+              )}
 
               {/* Dynamic Method Controls */}
               {method === 'ROUND_ROBIN' && (
@@ -809,6 +1208,42 @@ export const AllocationEngineView: React.FC<AllocationEngineViewProps> = ({
                       </div>
                     </div>
                   )}
+
+                  {/* Per-Tier Executive Multi-Select */}
+                  <div className="space-y-2 pt-2 border-t border-slate-200">
+                    <div className="font-medium text-slate-700">
+                      Per-Tier Executive Eligibility (leave unchecked to use all selected executives)
+                    </div>
+                    {(['LOWER', 'MIDDLE', 'UPPER'] as const).map((tierKey) => (
+                      <div key={tierKey} className="bg-white border border-slate-200 rounded p-2">
+                        <div className="font-semibold text-slate-800 mb-1">{tierKey} Tier</div>
+                        <div className="flex flex-wrap gap-2">
+                          {executives
+                            .filter((e) => selectedExecIds.includes(e.id))
+                            .map((ex) => {
+                              const checked = tierExecutives[tierKey].includes(ex.id);
+                              return (
+                                <label key={ex.id} className="flex items-center gap-1 cursor-pointer">
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    onChange={() =>
+                                      setTierExecutives((prev) => ({
+                                        ...prev,
+                                        [tierKey]: checked
+                                          ? prev[tierKey].filter((id) => id !== ex.id)
+                                          : [...prev[tierKey], ex.id],
+                                      }))
+                                    }
+                                  />
+                                  <span>{ex.name}</span>
+                                </label>
+                              );
+                            })}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
                 </div>
               )}
 
@@ -851,16 +1286,171 @@ export const AllocationEngineView: React.FC<AllocationEngineViewProps> = ({
                 </div>
               )}
 
+              {method === 'BUCKET_WISE' && (
+                <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg text-xs space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="flex items-center gap-2">
+                      <input
+                        type="checkbox"
+                        checked={allowBucketFallback}
+                        onChange={(e) => setAllowBucketFallback(e.target.checked)}
+                      />
+                      <span>Fallback to all selected executives if a bucket has no mapped specialists</span>
+                    </label>
+                    <select
+                      value={bucketMode}
+                      onChange={(e) => setBucketMode(e.target.value as 'EQUAL' | 'WEIGHTED')}
+                      className="px-2 py-1 border border-slate-300 rounded bg-white"
+                    >
+                      <option value="EQUAL">Equal Split per Bucket</option>
+                      <option value="WEIGHTED">Weighted Split per Bucket</option>
+                    </select>
+                  </div>
+
+                  {filtersMeta.buckets.length > 0 && (
+                    <div className="space-y-2 max-h-48 overflow-y-auto">
+                      <div className="font-medium text-slate-700">
+                        Per-Bucket Executive Matrix (optional override over profile eligible buckets)
+                      </div>
+                      {filtersMeta.buckets.map((bName) => (
+                        <div key={bName} className="bg-white border border-slate-200 rounded p-2 space-y-1.5">
+                          <div className="font-semibold text-slate-800">{bName}</div>
+                          <div className="flex flex-wrap gap-2">
+                            {executives
+                              .filter((e) => selectedExecIds.includes(e.id))
+                              .map((ex) => {
+                                const assigned = (bucketRules[bName] || []).includes(ex.id);
+                                return (
+                                  <div key={ex.id} className="flex items-center gap-1">
+                                    <label className="flex items-center gap-1 cursor-pointer">
+                                      <input
+                                        type="checkbox"
+                                        checked={assigned}
+                                        onChange={() => {
+                                          const cur = bucketRules[bName] || [];
+                                          const next = assigned
+                                            ? cur.filter((id) => id !== ex.id)
+                                            : [...cur, ex.id];
+                                          setBucketRules((prev) => {
+                                            const copy = { ...prev };
+                                            if (next.length === 0) delete copy[bName];
+                                            else copy[bName] = next;
+                                            return copy;
+                                          });
+                                        }}
+                                      />
+                                      <span>{ex.name}</span>
+                                    </label>
+                                    {bucketMode === 'WEIGHTED' && assigned && (
+                                      <input
+                                        type="number"
+                                        min={0.1}
+                                        step="0.1"
+                                        value={bucketWeights[bName]?.[ex.id] ?? ex.default_weight ?? 1}
+                                        onChange={(ev) =>
+                                          setBucketWeights((prev) => ({
+                                            ...prev,
+                                            [bName]: {
+                                              ...(prev[bName] || {}),
+                                              [ex.id]: Number(ev.target.value),
+                                            },
+                                          }))
+                                        }
+                                        className="w-12 px-1 py-0.5 border border-slate-300 rounded text-right font-mono text-[11px]"
+                                      />
+                                    )}
+                                  </div>
+                                );
+                              })}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
               {method === 'CITY_WISE' && (
-                <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg text-xs">
-                  <label className="flex items-center gap-2">
-                    <input
-                      type="checkbox"
-                      checked={allowCityFallback}
-                      onChange={(e) => setAllowCityFallback(e.target.checked)}
-                    />
-                    <span>Fallback to all selected executives if a city has zero eligible specialists</span>
-                  </label>
+                <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg text-xs space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="flex items-center gap-2">
+                      <input
+                        type="checkbox"
+                        checked={allowCityFallback}
+                        onChange={(e) => setAllowCityFallback(e.target.checked)}
+                      />
+                      <span>Fallback to all selected executives if a city has zero specialists</span>
+                    </label>
+                    <select
+                      value={cityMode}
+                      onChange={(e) => setCityMode(e.target.value as 'EQUAL' | 'WEIGHTED')}
+                      className="px-2 py-1 border border-slate-300 rounded bg-white"
+                    >
+                      <option value="EQUAL">Equal Split per City</option>
+                      <option value="WEIGHTED">Weighted Split per City</option>
+                    </select>
+                  </div>
+
+                  {filtersMeta.cities.length > 0 && (
+                    <div className="space-y-2 max-h-48 overflow-y-auto">
+                      <div className="font-medium text-slate-700">
+                        Per-City Executive Matrix (optional override over profile cities)
+                      </div>
+                      {filtersMeta.cities.map((cName) => (
+                        <div key={cName} className="bg-white border border-slate-200 rounded p-2 space-y-1.5">
+                          <div className="font-semibold text-slate-800">{cName}</div>
+                          <div className="flex flex-wrap gap-2">
+                            {executives
+                              .filter((e) => selectedExecIds.includes(e.id))
+                              .map((ex) => {
+                                const assigned = (cityRules[cName] || []).includes(ex.id);
+                                return (
+                                  <div key={ex.id} className="flex items-center gap-1">
+                                    <label className="flex items-center gap-1 cursor-pointer">
+                                      <input
+                                        type="checkbox"
+                                        checked={assigned}
+                                        onChange={() => {
+                                          const cur = cityRules[cName] || [];
+                                          const next = assigned
+                                            ? cur.filter((id) => id !== ex.id)
+                                            : [...cur, ex.id];
+                                          setCityRules((prev) => {
+                                            const copy = { ...prev };
+                                            if (next.length === 0) delete copy[cName];
+                                            else copy[cName] = next;
+                                            return copy;
+                                          });
+                                        }}
+                                      />
+                                      <span>{ex.name}</span>
+                                    </label>
+                                    {cityMode === 'WEIGHTED' && assigned && (
+                                      <input
+                                        type="number"
+                                        min={0.1}
+                                        step="0.1"
+                                        value={cityWeights[cName]?.[ex.id] ?? ex.default_weight ?? 1}
+                                        onChange={(ev) =>
+                                          setCityWeights((prev) => ({
+                                            ...prev,
+                                            [cName]: {
+                                              ...(prev[cName] || {}),
+                                              [ex.id]: Number(ev.target.value),
+                                            },
+                                          }))
+                                        }
+                                        className="w-12 px-1 py-0.5 border border-slate-300 rounded text-right font-mono text-[11px]"
+                                      />
+                                    )}
+                                  </div>
+                                );
+                              })}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -915,18 +1505,31 @@ export const AllocationEngineView: React.FC<AllocationEngineViewProps> = ({
                       <span>Stage 4: Respect Capacity Caps</span>
                     </label>
                   </div>
-                  <div>
-                    <label className="block text-slate-600 mb-1">Stage 3: Distribution Within Each Group</label>
-                    <select
-                      value={hybridInner}
-                      onChange={(e) => setHybridInner(e.target.value as typeof hybridInner)}
-                      className="w-full px-2.5 py-1.5 border border-slate-300 rounded-md bg-white"
-                    >
-                      <option value="POS_BALANCED">POS-Balanced</option>
-                      <option value="EQUAL">Equal</option>
-                      <option value="WEIGHTED">Weighted</option>
-                      <option value="ROUND_ROBIN">Round Robin</option>
-                    </select>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <div>
+                      <label className="block text-slate-600 mb-1">Stage 3: Distribution Within Each Group</label>
+                      <select
+                        value={hybridInner}
+                        onChange={(e) => setHybridInner(e.target.value as typeof hybridInner)}
+                        className="w-full px-2.5 py-1.5 border border-slate-300 rounded-md bg-white"
+                      >
+                        <option value="POS_BALANCED">POS-Balanced</option>
+                        <option value="EQUAL">Equal</option>
+                        <option value="WEIGHTED">Weighted</option>
+                        <option value="ROUND_ROBIN">Round Robin</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-slate-600 mb-1">Stage 5: Remainder Fallback</label>
+                      <select
+                        value={hybridRemainderFallback}
+                        onChange={(e) => setHybridRemainderFallback(e.target.value as 'ROUND_ROBIN' | 'NONE')}
+                        className="w-full px-2.5 py-1.5 border border-slate-300 rounded-md bg-white"
+                      >
+                        <option value="ROUND_ROBIN">Round-Robin Across Eligible Capacity</option>
+                        <option value="NONE">Leave Strict Unmatched Unassigned</option>
+                      </select>
+                    </div>
                   </div>
                 </div>
               )}
@@ -947,15 +1550,21 @@ export const AllocationEngineView: React.FC<AllocationEngineViewProps> = ({
                     checked={overrideCapacity}
                     onChange={(e) => setOverrideCapacity(e.target.checked)}
                   />
-                  <span>Allow capacity override</span>
+                  <span>Allow capacity override (Management authorization)</span>
                 </label>
               </div>
+
+              {overrideCapacity && (
+                <div className="p-2.5 bg-amber-50 border border-amber-200 rounded-md text-xs text-amber-900">
+                  <strong>Capacity Override Active:</strong> Case counts and maximum POS caps may be exceeded for selected executives. This override will be recorded in the allocation audit trail.
+                </div>
+              )}
 
               <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
                 <button
                   onClick={handleGeneratePreview}
                   disabled={busy}
-                  className="px-4 py-2 bg-blue-700 hover:bg-blue-800 disabled:opacity-50 text-white text-sm font-medium rounded-lg flex items-center gap-2 cursor-pointer"
+                  className="px-4 py-2 bg-blue-700 hover:bg-blue-800 disabled:opacity-50 text-white text-sm font-medium rounded-lg flex items-center gap-2 cursor-pointer whitespace-nowrap"
                 >
                   <Play className="w-4 h-4" />
                   <span>{busy ? 'Computing Preview...' : 'Generate Allocation Preview'}</span>
@@ -972,7 +1581,7 @@ export const AllocationEngineView: React.FC<AllocationEngineViewProps> = ({
                   <button
                     type="button"
                     onClick={handleSaveStrategy}
-                    className="px-2.5 py-1.5 text-xs font-medium border border-slate-300 hover:bg-slate-50 rounded-md flex items-center gap-1 cursor-pointer"
+                    className="px-2.5 py-1.5 text-xs font-medium border border-slate-300 hover:bg-slate-50 rounded-md flex items-center gap-1 cursor-pointer whitespace-nowrap"
                   >
                     <BookmarkPlus className="w-3.5 h-3.5" />
                     <span>Save Template</span>
@@ -1036,10 +1645,12 @@ export const AllocationEngineView: React.FC<AllocationEngineViewProps> = ({
                       <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
                         <tr>
                           <th className="text-left px-2.5 py-2 font-medium">Executive</th>
-                          <th className="text-right px-2.5 py-2 font-medium">Curr</th>
-                          <th className="text-right px-2.5 py-2 font-medium">+New</th>
-                          <th className="text-right px-2.5 py-2 font-medium">Proj</th>
-                          <th className="text-right px-2.5 py-2 font-medium">Proj POS</th>
+                          <th className="text-right px-2 py-2 font-medium">Curr</th>
+                          <th className="text-right px-2 py-2 font-medium">+New</th>
+                          <th className="text-right px-2 py-2 font-medium">Proj</th>
+                          <th className="text-right px-2 py-2 font-medium">Curr POS</th>
+                          <th className="text-right px-2 py-2 font-medium">+New POS</th>
+                          <th className="text-right px-2 py-2 font-medium">Proj POS</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100">
@@ -1056,22 +1667,62 @@ export const AllocationEngineView: React.FC<AllocationEngineViewProps> = ({
                                 </span>
                               )}
                             </td>
-                            <td className="px-2.5 py-2 text-right font-mono tabular-nums text-slate-600">
+                            <td className="px-2 py-2 text-right font-mono tabular-nums text-slate-600">
                               {String(ex.currentCases)}
                             </td>
-                            <td className="px-2.5 py-2 text-right font-mono tabular-nums text-blue-700 font-semibold">
+                            <td className="px-2 py-2 text-right font-mono tabular-nums text-blue-700 font-semibold">
                               +{String(ex.addedCases)}
                             </td>
-                            <td className="px-2.5 py-2 text-right font-mono tabular-nums text-slate-900">
+                            <td className="px-2 py-2 text-right font-mono tabular-nums text-slate-900">
                               {String(ex.projectedCases)}
                             </td>
-                            <td className="px-2.5 py-2 text-right font-mono tabular-nums text-slate-900">
+                            <td className="px-2 py-2 text-right font-mono tabular-nums text-slate-600">
+                              {formatPaise(Number(ex.currentPosPaise), true)}
+                            </td>
+                            <td className="px-2 py-2 text-right font-mono tabular-nums text-blue-700 font-semibold">
+                              +{formatPaise(Number(ex.addedPosPaise), true)}
+                            </td>
+                            <td className="px-2 py-2 text-right font-mono tabular-nums text-slate-900 font-semibold">
                               {formatPaise(Number(ex.projectedPosPaise), true)}
                             </td>
                           </tr>
                         ))}
                       </tbody>
                     </table>
+                  </div>
+
+                  {/* Bucket & City Distribution */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                    {Array.isArray(preview.bucketDistribution) && preview.bucketDistribution.length > 0 && (
+                      <div className="border border-slate-200 rounded-lg p-3 space-y-1">
+                        <div className="font-semibold text-slate-800">Bucket Distribution</div>
+                        {(preview.bucketDistribution as Array<{ bucket: string; count: number; posPaise: number }>).map(
+                          (b) => (
+                            <div key={b.bucket} className="flex justify-between font-mono text-[11px]">
+                              <span className="truncate">{b.bucket}</span>
+                              <span>
+                                {b.count} · {formatPaise(b.posPaise, true)}
+                              </span>
+                            </div>
+                          )
+                        )}
+                      </div>
+                    )}
+                    {Array.isArray(preview.cityDistribution) && preview.cityDistribution.length > 0 && (
+                      <div className="border border-slate-200 rounded-lg p-3 space-y-1 max-h-40 overflow-y-auto">
+                        <div className="font-semibold text-slate-800">City Distribution</div>
+                        {(preview.cityDistribution as Array<{ city: string; count: number; posPaise: number }>).map(
+                          (c) => (
+                            <div key={c.city} className="flex justify-between font-mono text-[11px]">
+                              <span className="truncate">{c.city}</span>
+                              <span>
+                                {c.count} · {formatPaise(c.posPaise, true)}
+                              </span>
+                            </div>
+                          )
+                        )}
+                      </div>
+                    )}
                   </div>
 
                   {Array.isArray(preview.tierDistribution) && preview.tierDistribution.length > 0 && (
@@ -1106,7 +1757,14 @@ export const AllocationEngineView: React.FC<AllocationEngineViewProps> = ({
                   )}
 
                   <button
-                    onClick={() => handleCommitToken(String(preview.previewToken))}
+                    onClick={() =>
+                      setConfirmCommitToken({
+                        token: String(preview.previewToken),
+                        count: Number(preview.assignedCount),
+                        posPaise: Number(preview.assignedPosPaise),
+                        label: `Smart Allocation (${method})`,
+                      })
+                    }
                     disabled={busy || Number(preview.assignedCount) === 0}
                     className="w-full py-2.5 px-4 bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white text-sm font-medium rounded-lg flex items-center justify-center gap-2 cursor-pointer"
                   >
@@ -1171,7 +1829,7 @@ export const AllocationEngineView: React.FC<AllocationEngineViewProps> = ({
               </h3>
               <p className="text-xs text-slate-500 mt-0.5">
                 {tab === 'EXCEL'
-                  ? 'Upload columns: Agreement ID, Executive Name. All rows validated atomically before commit.'
+                  ? 'Upload spreadsheet, verify Agreement ID & Executive Name columns, and validate atomically before commit.'
                   : 'Paste tab, comma, or newline-separated rows (Agreement ID + Executive Name, or Agreement IDs only for one executive).'}
               </p>
             </div>
@@ -1180,7 +1838,7 @@ export const AllocationEngineView: React.FC<AllocationEngineViewProps> = ({
                 onClick={() =>
                   downloadWithAuth('/api/v1/allocations/bulk-template.csv', 'bulk_assignment_template.csv')
                 }
-                className="px-3 py-1.5 text-xs font-medium border border-slate-300 rounded-md flex items-center gap-1.5 self-start cursor-pointer"
+                className="px-3 py-1.5 text-xs font-medium border border-slate-300 rounded-md flex items-center gap-1.5 self-start cursor-pointer whitespace-nowrap"
               >
                 <Download className="w-3.5 h-3.5" />
                 <span>Download Template</span>
@@ -1189,13 +1847,82 @@ export const AllocationEngineView: React.FC<AllocationEngineViewProps> = ({
           </div>
 
           {tab === 'EXCEL' ? (
-            <div className="space-y-3 max-w-lg">
-              <input
-                type="file"
-                accept=".csv,.xls,.xlsx"
-                onChange={(e) => setBulkFile(e.target.files?.[0] || null)}
-                className="block w-full text-sm text-slate-700 file:mr-4 file:py-2 file:px-4 file:rounded-lg file:border file:border-slate-300 file:text-xs file:font-medium file:bg-slate-50"
-              />
+            <div className="space-y-4">
+              <div className="max-w-lg">
+                <input
+                  type="file"
+                  accept=".csv,.xls,.xlsx"
+                  onChange={(e) => handleBulkFileChange(e.target.files?.[0] || null)}
+                  className="block w-full text-sm text-slate-700 file:mr-4 file:py-2 file:px-4 file:rounded-lg file:border file:border-slate-300 file:text-xs file:font-medium file:bg-slate-50"
+                />
+              </div>
+
+              {bulkParsed && (
+                <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg space-y-3 text-xs">
+                  <div className="font-semibold text-slate-800">
+                    Column Mapping ({bulkParsed.totalRows} rows detected)
+                    {bulkParsed.ambiguous && ' — verify column selection below'}
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 max-w-xl">
+                    <div>
+                      <label className="block text-slate-600 mb-1">Agreement ID Column *</label>
+                      <select
+                        value={bulkParsed.agreementCol}
+                        onChange={(e) =>
+                          setBulkParsed({ ...bulkParsed, agreementCol: e.target.value })
+                        }
+                        className="w-full px-2.5 py-1.5 border border-slate-300 rounded-md bg-white"
+                      >
+                        {bulkParsed.headers.map((h) => (
+                          <option key={h} value={h}>
+                            {h}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-slate-600 mb-1">Executive Name Column *</label>
+                      <select
+                        value={bulkParsed.executiveCol}
+                        onChange={(e) =>
+                          setBulkParsed({ ...bulkParsed, executiveCol: e.target.value })
+                        }
+                        className="w-full px-2.5 py-1.5 border border-slate-300 rounded-md bg-white"
+                      >
+                        {bulkParsed.headers.map((h) => (
+                          <option key={h} value={h}>
+                            {h}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                  {bulkParsed.sampleRows.length > 0 && (
+                    <div className="overflow-x-auto border border-slate-200 rounded bg-white">
+                      <table className="w-full text-[11px]">
+                        <thead className="bg-slate-50 border-b border-slate-200">
+                          <tr>
+                            <th className="text-left px-2 py-1.5 font-medium">
+                              Mapped Agreement ({bulkParsed.agreementCol})
+                            </th>
+                            <th className="text-left px-2 py-1.5 font-medium">
+                              Mapped Executive ({bulkParsed.executiveCol})
+                            </th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100 font-mono">
+                          {bulkParsed.sampleRows.slice(0, 4).map((sr, idx) => (
+                            <tr key={idx}>
+                              <td className="px-2 py-1">{String(sr[bulkParsed.agreementCol] ?? '')}</td>
+                              <td className="px-2 py-1">{String(sr[bulkParsed.executiveCol] ?? '')}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           ) : (
             <div className="space-y-3">
@@ -1265,8 +1992,25 @@ export const AllocationEngineView: React.FC<AllocationEngineViewProps> = ({
               </div>
 
               {Number(bulkValidation.errorCount) > 0 && (
-                <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs space-y-1.5">
-                  <div className="font-semibold text-red-800">Validation Errors</div>
+                <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-red-800">Validation Errors</span>
+                    {Boolean(bulkValidation.failedBatchId) && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          downloadWithAuth(
+                            `/api/v1/allocations/batches/${String(bulkValidation.failedBatchId)}/errors.csv`,
+                            `bulk_allocation_errors_${String(bulkValidation.failedBatchId)}.csv`
+                          )
+                        }
+                        className="text-blue-700 hover:underline font-medium flex items-center gap-1 cursor-pointer"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>Download Error CSV (Batch #{String(bulkValidation.failedBatchId)})</span>
+                      </button>
+                    )}
+                  </div>
                   <ul className="max-h-32 overflow-y-auto font-mono text-red-700 space-y-0.5">
                     {(bulkValidation.errors as Array<{ rowNumber: number; agreementId: string; errorMessage: string }>).map(
                       (er, idx) => (
@@ -1289,7 +2033,14 @@ export const AllocationEngineView: React.FC<AllocationEngineViewProps> = ({
 
               {Boolean(bulkValidation.previewToken) && (
                 <button
-                  onClick={() => handleCommitToken(String(bulkValidation.previewToken))}
+                  onClick={() =>
+                    setConfirmCommitToken({
+                      token: String(bulkValidation.previewToken),
+                      count: Number(bulkValidation.validCount),
+                      posPaise: Number(bulkValidation.totalValidPosPaise),
+                      label: tab === 'EXCEL' ? 'Bulk Excel Allocation' : 'Bulk Paste Allocation',
+                    })
+                  }
                   disabled={busy}
                   className="px-4 py-2 bg-emerald-700 hover:bg-emerald-800 text-white text-sm font-medium rounded-lg flex items-center gap-2 cursor-pointer"
                 >
@@ -1307,8 +2058,9 @@ export const AllocationEngineView: React.FC<AllocationEngineViewProps> = ({
 
       {/* Allocation Batch Audit Table */}
       <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-        <div className="px-4 py-3 border-b border-slate-200">
+        <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between">
           <h3 className="text-sm font-semibold text-slate-900">Allocation Batch Audit Log</h3>
+          <span className="text-xs text-slate-500">Click any row to inspect batch items &amp; executive breakdown</span>
         </div>
         <div className="overflow-x-auto">
           <table className="w-full text-sm">
@@ -1318,6 +2070,7 @@ export const AllocationEngineView: React.FC<AllocationEngineViewProps> = ({
                 <th className="text-left px-4 py-2.5 font-medium">Client</th>
                 <th className="text-left px-4 py-2.5 font-medium">Method</th>
                 <th className="text-left px-4 py-2.5 font-medium">Source</th>
+                <th className="text-left px-4 py-2.5 font-medium">Status</th>
                 <th className="text-right px-4 py-2.5 font-medium">Cases</th>
                 <th className="text-right px-4 py-2.5 font-medium">POS</th>
                 <th className="text-left px-4 py-2.5 font-medium">Operator</th>
@@ -1327,17 +2080,28 @@ export const AllocationEngineView: React.FC<AllocationEngineViewProps> = ({
             <tbody className="divide-y divide-slate-100">
               {batches.length === 0 ? (
                 <tr>
-                  <td colSpan={8} className="px-4 py-8 text-center text-sm text-slate-500">
+                  <td colSpan={9} className="px-4 py-8 text-center text-sm text-slate-500">
                     No allocation batches committed yet.
                   </td>
                 </tr>
               ) : (
                 batches.map((b) => (
-                  <tr key={String(b.id)}>
-                    <td className="px-4 py-2.5 font-mono text-xs">#{String(b.id)}</td>
+                  <tr
+                    key={String(b.id)}
+                    onClick={() => openBatchDetail(Number(b.id))}
+                    className="hover:bg-blue-50/40 cursor-pointer"
+                  >
+                    <td className="px-4 py-2.5 font-mono text-xs text-blue-800 font-semibold">
+                      #{String(b.id)}
+                    </td>
                     <td className="px-4 py-2.5">{String(b.client_name)}</td>
                     <td className="px-4 py-2.5 font-mono text-xs">{String(b.method)}</td>
                     <td className="px-4 py-2.5 text-xs text-slate-600">{String(b.import_method)}</td>
+                    <td className="px-4 py-2.5 text-xs font-semibold">
+                      <span className={b.status === 'FAILED' ? 'text-red-700' : 'text-emerald-700'}>
+                        {String(b.status)}
+                      </span>
+                    </td>
                     <td className="px-4 py-2.5 text-right font-mono tabular-nums">
                       {formatNumber(Number(b.total_cases))}
                     </td>
@@ -1355,6 +2119,126 @@ export const AllocationEngineView: React.FC<AllocationEngineViewProps> = ({
           </table>
         </div>
       </div>
+
+      {/* Batch Detail Modal */}
+      {batchDetail && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+          <div className="fixed inset-0 bg-slate-900/50" onClick={() => setBatchDetail(null)} />
+          <div className="relative z-10 w-full max-w-3xl bg-white border border-slate-200 rounded-xl shadow-xl max-h-[85vh] flex flex-col overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900 font-mono">
+                  Batch #{String(batchDetail.batch.id)} · {String(batchDetail.batch.method)} ({String(batchDetail.batch.status)})
+                </h3>
+                <div className="text-xs text-slate-500 mt-0.5">
+                  {String(batchDetail.batch.client_name)} · By {String(batchDetail.batch.operator_name)} ·{' '}
+                  {formatIstDateTime(String(batchDetail.batch.created_at))}
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                {batchDetail.batch.status === 'FAILED' && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      downloadWithAuth(
+                        `/api/v1/allocations/batches/${String(batchDetail.batch.id)}/errors.csv`,
+                        `bulk_allocation_errors_${String(batchDetail.batch.id)}.csv`
+                      )
+                    }
+                    className="px-3 py-1.5 text-xs font-medium border border-red-200 text-red-700 hover:bg-red-50 rounded-md flex items-center gap-1 cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Errors CSV</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setBatchDetail(null)}
+                  className="p-1.5 text-slate-400 hover:text-slate-700 rounded cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+            <div className="p-5 overflow-y-auto space-y-4 text-xs">
+              {batchDetail.executives.length > 0 && (
+                <div>
+                  <div className="font-semibold text-slate-800 mb-2">Executive Breakdown</div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    {batchDetail.executives.map((ex, i) => (
+                      <div key={i} className="border border-slate-200 rounded p-2.5 flex justify-between">
+                        <span className="font-medium text-slate-900">{String(ex.executive_name)}</span>
+                        <span className="font-mono tabular-nums text-slate-700">
+                          {String(ex.assigned_count)} cases · {formatPaise(Number(ex.assigned_pos_paise))}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div>
+                <div className="font-semibold text-slate-800 mb-2">
+                  Batch Items ({batchDetail.items.length})
+                </div>
+                <div className="border border-slate-200 rounded overflow-x-auto">
+                  <table className="w-full text-xs">
+                    <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                      <tr>
+                        <th className="text-left px-3 py-2 font-medium">Agreement ID</th>
+                        <th className="text-left px-3 py-2 font-medium">Previous Owner</th>
+                        <th className="text-left px-3 py-2 font-medium">New Owner</th>
+                        <th className="text-right px-3 py-2 font-medium">POS</th>
+                        <th className="text-left px-3 py-2 font-medium">Status / Message</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {batchDetail.items.map((it, idx) => (
+                        <tr key={idx}>
+                          <td className="px-3 py-1.5 font-mono">{String(it.agreement_id)}</td>
+                          <td className="px-3 py-1.5 text-slate-600">{String(it.previous_owner_name || '—')}</td>
+                          <td className="px-3 py-1.5 text-slate-900">{String(it.new_owner_name || '—')}</td>
+                          <td className="px-3 py-1.5 text-right font-mono tabular-nums">
+                            {formatPaise(Number(it.assigned_pos_paise || 0))}
+                          </td>
+                          <td className="px-3 py-1.5">
+                            <span className={it.status === 'ERROR' ? 'text-red-700 font-mono' : 'text-emerald-700'}>
+                              {it.error_message ? String(it.error_message) : String(it.status)}
+                            </span>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <ConfirmActionModal
+        open={Boolean(confirmCommitToken)}
+        title="Confirm Atomic Allocation Commit"
+        summary="This atomically updates case ownership, writes open intervals to Case Ownership History, and records an immutable allocation audit batch."
+        details={
+          confirmCommitToken
+            ? [
+                { label: 'Method', value: confirmCommitToken.label },
+                { label: 'Assigned Cases', value: formatNumber(confirmCommitToken.count) },
+                { label: 'Assigned POS', value: formatPaise(confirmCommitToken.posPaise) },
+              ]
+            : []
+        }
+        confirmLabel="Commit Allocation Batch"
+        confirmTone="emerald"
+        showRemarks={false}
+        busy={busy}
+        onConfirm={() => {
+          if (confirmCommitToken) handleCommitToken(confirmCommitToken.token);
+        }}
+        onCancel={() => setConfirmCommitToken(null)}
+      />
     </div>
   );
 };

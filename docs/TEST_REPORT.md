@@ -1,8 +1,8 @@
 # Automated Verification & Test Report
 
 **Application**: Mahavtaar Intelligent Case Manager  
-**Test Runner**: `npx tsx --test tests/verify_phase1_to_3.ts tests/verify_phase1_to_8.ts`  
-**Execution Result**: **10 / 10 Passed (`0` Failed)**  
+**Test Runner**: `npx tsx --test tests/verify_phase1_to_3.ts tests/verify_phase1_to_8.ts tests/verify_audit_remediation.ts`  
+**Execution Result**: **19 / 19 Passed (`0` Failed)**  
 
 ---
 
@@ -10,16 +10,25 @@
 
 | # | Test Suite & Case | Category | Status | Duration |
 |---|---|---|---|---|
-| 1 | `parseAmountToPaise converts decimal strings without float drift` | Financial Precision | PASS | 2.90 ms |
-| 2 | `Equal, Round Robin, ABC Ratio, Weighted, and Custom algorithms allocate deterministically` | Allocation Engine | PASS | 8.20 ms |
-| 3 | `Lower/Middle/Upper, POS Balanced, Random Shuffle seed reproducibility, Bucket, City, Capacity & Hybrid` | Allocation Engine | PASS | 2.17 ms |
-| 4 | `Excludes settled, locked, and release-requested cases` | Allocation Safety | PASS | 0.28 ms |
-| 5 | `1. Ownership, Atomic Allocation Preview/Commit & Stale Version Prevention` | Ownership & Concurrency | PASS | 667.79 ms |
-| 6 | `2. Transfer Request Acceptance + Atomic Ownership Switch & Historical Preservation` | Transfers & History | PASS | 23.88 ms |
-| 7 | `3. Payment Timestamp Parsing, Multi-Owner Historical Attribution, DAC/ECS/Special & Settlement/Rollback` | Payments, Attribution & Rollback | PASS | 92.00 ms |
-| 8 | `4. Release Workflow, Rejection, Ready-to-Assign Pool & Restricted Exclusions` | Releases & Pool Governance | PASS | 27.28 ms |
-| 9 | `5. Security & Strict 2-Role RBAC Enforcement` | RBAC & Tenant Isolation | PASS | 36.92 ms |
-| 10 | `6. Reporting & POS Non-Double-Counting Reconciliation` | Reporting & POS Integrity | PASS | 125.40 ms |
+| 1 | `parseAmountToPaise converts decimal strings without float drift` | Financial Precision | PASS | 1.30 ms |
+| 2 | `Equal, Round Robin, ABC Ratio, Weighted, and Custom algorithms allocate deterministically` | Allocation Engine | PASS | 6.39 ms |
+| 3 | `Lower/Middle/Upper, POS Balanced, Random Shuffle seed reproducibility, Bucket, City, Capacity & Hybrid` | Allocation Engine | PASS | 1.89 ms |
+| 4 | `Excludes settled, locked, and release-requested cases` | Allocation Safety | PASS | 0.26 ms |
+| 5 | `1. Ownership, Atomic Allocation Preview/Commit & Stale Version Prevention` | Ownership & Concurrency | PASS | 603.11 ms |
+| 6 | `2. Transfer Request Acceptance + Atomic Ownership Switch & Historical Preservation` | Transfers & History | PASS | 19.90 ms |
+| 7 | `3. Payment Timestamp Parsing, Multi-Owner Historical Attribution, DAC/ECS/Special & Settlement/Rollback` | Payments, Attribution & Rollback | PASS | 57.52 ms |
+| 8 | `4. Release Workflow, Rejection, Ready-to-Assign Pool & Restricted Exclusions` | Releases & Pool Governance | PASS | 18.49 ms |
+| 9 | `5. Security & Strict 2-Role RBAC Enforcement` | RBAC & Tenant Isolation | PASS | 16.23 ms |
+| 10 | `6. Reporting & POS Non-Double-Counting Reconciliation` | Reporting & POS Integrity | PASS | 111.28 ms |
+| 11 | `1. Case Notes Visibility (Internal Management Notes Hidden from Employees)` | Case Notes & RBAC | PASS | 594.46 ms |
+| 12 | `2. Case Documents Upload, Authenticated Download, Delete & Traversal Protection` | Documents & Security | PASS | 29.03 ms |
+| 13 | `3. Case Restriction (RESTRICT / CLEAR), Allocation Exclusion & Ownership Endpoint` | Governance & Ownership | PASS | 33.04 ms |
+| 14 | `4. Controlled Attribute Correction & Point-in-Time City/Bucket Attribution in Reports` | Temporal Attributes | PASS | 14.31 ms |
+| 15 | `5. Saved Filter Presets CRUD & Multi-Agreement Case Drill-Down` | Saved Filters & Drill-Down | PASS | 11.05 ms |
+| 16 | `6. Smart Allocation Remainder Rules, City-Wise Weighted & Bulk Parse / Failed CSV` | Smart Engine & Bulk Mapping | PASS | 32.74 ms |
+| 17 | `7. 3-Step Payment Import Wizard (Parse -> Validate -> Commit)` | Payment Import Wizard | PASS | 22.18 ms |
+| 18 | `8. Employee Release Clarification Resubmit & Ready-Pool Filters` | Releases & Pool Filters | PASS | 23.91 ms |
+| 19 | `9. Organization Profile, Client Settings, SQLite Backup Download & CSV Formula Sanitization` | Admin, Backup & CSV Safety | PASS | 23.72 ms |
 
 ---
 
@@ -28,27 +37,24 @@
 ### Category 1: Ownership Integrity & Atomic Concurrency
 - Verified 3-step Master Import (`parse` -> `validate` -> `commit`) ingests cases in exact integer paise.
 - Simulated concurrent modification incrementing `cases.version` between `/allocations/preview` and `/allocations/commit`; confirmed `409 Conflict` aborted the entire batch atomically with zero partial assignments.
-- Confirmed single non-overlapping open ownership intervals (`released_at IS NULL`) per active case.
+- Verified `/api/v1/ownership/:caseId` endpoint and single non-overlapping open ownership intervals (`released_at IS NULL`) per active case.
 
 ### Category 2: Transfers & Historical Preservation
 - Verified Management cannot approve a transfer while status is `PENDING_ACCEPTANCE` (`409 Conflict`).
 - Verified recipient acceptance (`ACCEPTED`) leaves ownership with requester until Management approval, then switches ownership atomically, closing `[assigned_at, released_at)` for Executive A and opening a continuous interval for Executive B.
 - Verified Management Direct Reassignment works without recipient acceptance.
 
-### Category 3: Payments, Attribution, DAC Separation & Rollback
+### Category 3: Payments, Attribution, DAC Separation, Payment Wizard & Rollback
 - Verified `parsePaymentTimestampUtc` strictly rejects missing date or time components (`null`).
-- Backdated multi-owner intervals (`tStart1 -> tSwitch -> OPEN`) and uploaded a mixed CSV (`DAC` during Emp A's tenure, `DAC`/`ECS`/`SPECIAL` during Emp B's tenure, an unattributed payment prior to assignment, an invalid negative amount, and a duplicate `source_reference` retry).
-- Confirmed exact historical attribution (`REF-DAC-1` -> Emp A, `REF-DAC-2` -> Emp B, duplicate rejected, negative rejected, unattributed flagged as `UNATTRIBUTED_EXCEPTION`).
-- Confirmed partial `PAID` decisions never auto-mark `Already Paid`, reversals (`REVERSED`) exclude `SPECIAL` from active totals, explicit Settlement Confirmation sets `Already Paid` + `is_locked = 1`, and post-settlement **Rollback** assignment leaves original DAC credit (`₹10,000.00` for Emp A, `₹15,000.00` DAC + `₹5,000.00` ECS for Emp B) intact.
+- Verified 3-step Payment Import Wizard (`batches/parse` -> `batches/:id/validate` -> `batches/:id/commit`), strict blocking on unskipped validation errors, `skipErrors` commit, and downloadable sanitized error CSVs.
+- Confirmed exact historical attribution, partial payment handling (`Partial Payment` vs `Already Paid`), `REVERSED` isolation, explicit Settlement confirmation, and post-settlement Rollback preservation of original DAC totals.
 
-### Category 4: Release Workflow & Ready-to-Assign Pool
-- Verified release submission, Management rejection returning case to `Active`, re-submission, and approval moving the case to `Ready to Assign` while preserving `case_release_history`.
-- Confirmed Ready-to-Assign pool strictly excludes settled/locked/rollback cases and blocks invalid release requests on locked cases (`400 Bad Request`).
+### Category 4: Releases, Ready Pool & Governance
+- Verified release submission, rejection, clarification return (`CLARIFICATION_REQUESTED`), employee clarification resubmission (`POST /api/v1/releases/:id/resubmit`), approval to Ready Pool, and Ready Pool filtering (`previousOwnerId`, `dateFrom`, `dateTo`).
+- Verified Management Case Restriction (`RESTRICT` / `CLEAR`), exclusion from allocation preview, and dashboard restricted KPI tracking.
 
-### Category 5: Security & Strict 2-Role RBAC
-- Confirmed Employees receive `403 Forbidden` when querying unauthorized clients (`/cases?clientId=`), inspecting restricted or unowned Ready-to-Assign cases (`/cases/:id`), submitting financial Paid/Unpaid decisions (`/payments/:id/decision`), reviewing releases, or accessing `/dashboard/management` and `/reports/*`.
-
-### Category 6: Reporting & POS Non-Double-Counting Reconciliation
-- Verified that across a case with **5 payment transactions**, `totalCases` (`4`) and `totalPosPaise` (`₹5,30,000.00`) reconcile **100% without payment-join multiplication** (`assigned + unassigned === total` and `paid + unpaid === total`).
-- Confirmed 4-tier cascading filter clears stale `executiveId` when `UNASSIGNED` is selected.
-- Executed all **22 Management reports** and **DB Intelligence** engine cleanly (`200 OK`) and verified City + Bucket report POS equals `₹5,30,000.00`.
+### Category 5: Case Notes, Secure Documents, Attribute History & Security
+- Confirmed Management internal case notes (`is_internal = 1`) are excluded from Employee case detail responses, while shared notes (`is_internal = 0`) remain visible.
+- Verified local file upload outside web root (`data/uploads/cases/...`), authenticated download authorization checks, Management-only delete, and strict fail-closed path traversal confinement (`resolveSafeStoragePath`).
+- Verified controlled attribute correction logs diffs in `case_attributes_history` and that historical payment reports (`city_dac`, `bucket_dac`, `city_bucket_collection`) preserve point-in-time City and Bucket attribution.
+- Verified CSV formula injection sanitization (`sanitizeCsvCell`) across exports and verified `VACUUM INTO` SQLite backup download (`403` for Employees, valid SQLite binary header for Management).

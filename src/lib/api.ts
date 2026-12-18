@@ -60,3 +60,41 @@ export async function downloadWithAuth(url: string, filename: string): Promise<v
   a.remove();
   URL.revokeObjectURL(objUrl);
 }
+
+export async function downloadWithPostAuth(
+  url: string,
+  body: unknown,
+  fallbackFilename: string
+): Promise<void> {
+  const headers = new Headers({ 'Content-Type': 'application/json' });
+  if (memoryToken) {
+    headers.set('Authorization', `Bearer ${memoryToken}`);
+  }
+  const res = await fetch(url, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(body),
+  });
+  const contentType = res.headers.get('content-type') || '';
+  if (!res.ok) {
+    let message = `Export failed (${res.status})`;
+    if (contentType.includes('application/json')) {
+      const errBody = await res.json().catch(() => ({}));
+      if (errBody?.error) message = String(errBody.error);
+    }
+    throw new Error(message);
+  }
+  const disposition = res.headers.get('content-disposition') || '';
+  const match = disposition.match(/filename="([^"]+)"/);
+  const filename = match ? match[1] : fallbackFilename;
+  const blob = await res.blob();
+  const objUrl = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = objUrl;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(objUrl);
+}
+

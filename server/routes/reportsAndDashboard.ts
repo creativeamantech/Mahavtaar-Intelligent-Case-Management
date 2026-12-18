@@ -4,6 +4,7 @@ import {
   getAuthorizedClientIds,
   requireAuth,
   requireRole,
+  sanitizeCsvCell,
   userCanAccessClient,
 } from '../security.ts';
 import type { AuthedRequest } from '../security.ts';
@@ -15,11 +16,17 @@ export const reportsRouter = Router();
 dashboardRouter.use(requireAuth);
 reportsRouter.use(requireAuth);
 
-const PAID_CASE_EXPR =
-  "(c.case_status = 'Already Paid' OR c.settlement_status IN ('Settled', 'Partial Payment', 'Pending Settlement Review') OR EXISTS (SELECT 1 FROM payment_transactions pt WHERE pt.case_id = c.id AND pt.decision = 'PAID'))";
+const FULLY_SETTLED_EXPR =
+  "(c.settlement_status = 'FULLY_SETTLED' OR c.case_status = 'Closed Settled')";
+
+const PARTIALLY_PAID_EXPR = "(c.settlement_status = 'PARTIALLY_PAID')";
+
+const PENDING_SETTLEMENT_EXPR = "(c.settlement_status = 'PENDING_SETTLEMENT_REVIEW')";
+
+const UNPAID_CASE_EXPR = "(c.settlement_status = 'UNPAID')";
 
 const PENDING_REVIEW_CASE_EXPR =
-  `((NOT ${PAID_CASE_EXPR}) AND EXISTS (SELECT 1 FROM payment_transactions pt WHERE pt.case_id = c.id AND pt.decision = 'PENDING_REVIEW'))`;
+  `((NOT ${FULLY_SETTLED_EXPR}) AND (${PENDING_SETTLEMENT_EXPR} OR EXISTS (SELECT 1 FROM payment_transactions pt WHERE pt.case_id = c.id AND pt.decision = 'PENDING_REVIEW')))`;
 
 function resolveClientScope(req: AuthedRequest) {
   const user = req.user!;
@@ -83,10 +90,18 @@ function buildManagementScope(req: AuthedRequest) {
   }
 
   const paidState = String(req.query.paidState || '').toUpperCase();
-  if (paidState === 'PAID') {
-    where.push(PAID_CASE_EXPR);
+  if (paidState === 'FULLY_SETTLED' || paidState === 'PAID') {
+    where.push(FULLY_SETTLED_EXPR);
+  } else if (paidState === 'PARTIALLY_PAID') {
+    where.push(PARTIALLY_PAID_EXPR);
+  } else if (paidState === 'PENDING_SETTLEMENT_REVIEW' || paidState === 'PENDING_SETTLEMENT') {
+    where.push(PENDING_SETTLEMENT_EXPR);
   } else if (paidState === 'UNPAID') {
-    where.push(`(NOT ${PAID_CASE_EXPR})`);
+    where.push(UNPAID_CASE_EXPR);
+  } else if (paidState === 'NOT_SETTLED') {
+    where.push(`(NOT ${FULLY_SETTLED_EXPR})`);
+  } else if (paidState === 'DISCREPANCY') {
+    where.push('c.settlement_discrepancy_flag = 1');
   }
 
   return {
@@ -121,15 +136,22 @@ dashboardRouter.get('/management', requireRole('MANAGEMENT'), (req: AuthedReques
         unassignedPosPaise: 0,
         paidCases: 0,
         paidPosPaise: 0,
+        fullySettledCases: 0,
+        fullySettledPosPaise: 0,
+        partiallyPaidCases: 0,
+        partiallyPaidPosPaise: 0,
         unpaidCases: 0,
         unpaidPosPaise: 0,
         pendingSettlementReviewCases: 0,
         pendingSettlementReviewPosPaise: 0,
+        discrepancyCasesCount: 0,
         readyToAssignCases: 0,
         readyToAssignPosPaise: 0,
         releaseRequestsCount: 0,
         rollbackCases: 0,
         rollbackPosPaise: 0,
+        restrictedCases: 0,
+        restrictedPosPaise: 0,
         totalDacPaise: 0,
         totalEcsPaise: 0,
         totalSpecialPaise: 0,
@@ -158,16 +180,21 @@ dashboardRouter.get('/management', requireRole('MANAGEMENT'), (req: AuthedReques
          COALESCE(SUM(CASE WHEN c.current_owner_id IS NOT NULL THEN c.principal_outstanding_paise ELSE 0 END), 0) AS assignedPosPaise,
          SUM(CASE WHEN c.current_owner_id IS NULL THEN 1 ELSE 0 END) AS unassignedCases,
          COALESCE(SUM(CASE WHEN c.current_owner_id IS NULL THEN c.principal_outstanding_paise ELSE 0 END), 0) AS unassignedPosPaise,
-         SUM(CASE WHEN ${PAID_CASE_EXPR} THEN 1 ELSE 0 END) AS paidCases,
-         COALESCE(SUM(CASE WHEN ${PAID_CASE_EXPR} THEN c.principal_outstanding_paise ELSE 0 END), 0) AS paidPosPaise,
-         SUM(CASE WHEN NOT ${PAID_CASE_EXPR} THEN 1 ELSE 0 END) AS unpaidCases,
-         COALESCE(SUM(CASE WHEN NOT ${PAID_CASE_EXPR} THEN c.principal_outstanding_paise ELSE 0 END), 0) AS unpaidPosPaise,
-         SUM(CASE WHEN c.settlement_status = 'Pending Settlement Review' THEN 1 ELSE 0 END) AS pendingSettlementReviewCases,
-         COALESCE(SUM(CASE WHEN c.settlement_status = 'Pending Settlement Review' THEN c.principal_outstanding_paise ELSE 0 END), 0) AS pendingSettlementReviewPosPaise,
+         SUM(CASE WHEN ${FULLY_SETTLED_EXPR} THEN 1 ELSE 0 END) AS fullySettledCases,
+         COALESCE(SUM(CASE WHEN ${FULLY_SETTLED_EXPR} THEN c.principal_outstanding_paise ELSE 0 END), 0) AS fullySettledPosPaise,
+         SUM(CASE WHEN ${PARTIALLY_PAID_EXPR} THEN 1 ELSE 0 END) AS partiallyPaidCases,
+         COALESCE(SUM(CASE WHEN ${PARTIALLY_PAID_EXPR} THEN c.principal_outstanding_paise ELSE 0 END), 0) AS partiallyPaidPosPaise,
+         SUM(CASE WHEN ${UNPAID_CASE_EXPR} THEN 1 ELSE 0 END) AS unpaidCases,
+         COALESCE(SUM(CASE WHEN ${UNPAID_CASE_EXPR} THEN c.principal_outstanding_paise ELSE 0 END), 0) AS unpaidPosPaise,
+         SUM(CASE WHEN ${PENDING_SETTLEMENT_EXPR} THEN 1 ELSE 0 END) AS pendingSettlementReviewCases,
+         COALESCE(SUM(CASE WHEN ${PENDING_SETTLEMENT_EXPR} THEN c.principal_outstanding_paise ELSE 0 END), 0) AS pendingSettlementReviewPosPaise,
+         SUM(CASE WHEN c.settlement_discrepancy_flag = 1 THEN 1 ELSE 0 END) AS discrepancyCasesCount,
          SUM(CASE WHEN c.case_status = 'Ready to Assign' THEN 1 ELSE 0 END) AS readyToAssignCases,
          COALESCE(SUM(CASE WHEN c.case_status = 'Ready to Assign' THEN c.principal_outstanding_paise ELSE 0 END), 0) AS readyToAssignPosPaise,
          SUM(CASE WHEN c.case_status IN ('Rollback Assigned', 'Rollback Closed') THEN 1 ELSE 0 END) AS rollbackCases,
-         COALESCE(SUM(CASE WHEN c.case_status IN ('Rollback Assigned', 'Rollback Closed') THEN c.principal_outstanding_paise ELSE 0 END), 0) AS rollbackPosPaise
+         COALESCE(SUM(CASE WHEN c.case_status IN ('Rollback Assigned', 'Rollback Closed') THEN c.principal_outstanding_paise ELSE 0 END), 0) AS rollbackPosPaise,
+         SUM(CASE WHEN c.case_status = 'Restricted / Under Review' THEN 1 ELSE 0 END) AS restrictedCases,
+         COALESCE(SUM(CASE WHEN c.case_status = 'Restricted / Under Review' THEN c.principal_outstanding_paise ELSE 0 END), 0) AS restrictedPosPaise
        FROM cases c
        WHERE ${scope.whereSql}`
     )
@@ -273,8 +300,13 @@ dashboardRouter.get('/management', requireRole('MANAGEMENT'), (req: AuthedReques
     joinClause = 'LEFT JOIN users u ON u.id = c.current_owner_id';
     groupExpr = "COALESCE(u.name, 'Unassigned')";
   } else if (scope.executiveId || (scope.city && scope.assignedState === 'UNASSIGNED')) {
-    hierarchyLevel = 'PAID_UNPAID';
-    groupExpr = `CASE WHEN ${PAID_CASE_EXPR} THEN 'Paid' ELSE 'Unpaid' END`;
+    hierarchyLevel = 'SETTLEMENT_STATE';
+    groupExpr = `CASE
+      WHEN ${FULLY_SETTLED_EXPR} THEN 'FULLY_SETTLED'
+      WHEN ${PENDING_SETTLEMENT_EXPR} THEN 'PENDING_SETTLEMENT_REVIEW'
+      WHEN ${PARTIALLY_PAID_EXPR} THEN 'PARTIALLY_PAID'
+      ELSE 'UNPAID'
+    END`;
   }
 
   const breakdownRows = db
@@ -282,20 +314,14 @@ dashboardRouter.get('/management', requireRole('MANAGEMENT'), (req: AuthedReques
       `SELECT ${groupExpr} AS label,
               COUNT(*) AS totalCases,
               COALESCE(SUM(c.principal_outstanding_paise), 0) AS totalPosPaise,
-              SUM(CASE WHEN ${PAID_CASE_EXPR} THEN 1 ELSE 0 END) AS paidCases,
-              COALESCE(SUM(CASE WHEN ${PAID_CASE_EXPR} THEN c.principal_outstanding_paise ELSE 0 END), 0) AS paidPosPaise,
-              SUM(CASE WHEN NOT ${PAID_CASE_EXPR} THEN 1 ELSE 0 END) AS unpaidCases,
-              COALESCE(SUM(CASE WHEN NOT ${PAID_CASE_EXPR} THEN c.principal_outstanding_paise ELSE 0 END), 0) AS unpaidPosPaise,
+              SUM(CASE WHEN ${FULLY_SETTLED_EXPR} THEN 1 ELSE 0 END) AS paidCases,
+              COALESCE(SUM(CASE WHEN ${FULLY_SETTLED_EXPR} THEN c.principal_outstanding_paise ELSE 0 END), 0) AS paidPosPaise,
+              SUM(CASE WHEN ${PARTIALLY_PAID_EXPR} THEN 1 ELSE 0 END) AS partiallyPaidCases,
+              COALESCE(SUM(CASE WHEN ${PARTIALLY_PAID_EXPR} THEN c.principal_outstanding_paise ELSE 0 END), 0) AS partiallyPaidPosPaise,
+              SUM(CASE WHEN ${UNPAID_CASE_EXPR} THEN 1 ELSE 0 END) AS unpaidCases,
+              COALESCE(SUM(CASE WHEN ${UNPAID_CASE_EXPR} THEN c.principal_outstanding_paise ELSE 0 END), 0) AS unpaidPosPaise,
               SUM(CASE WHEN ${PENDING_REVIEW_CASE_EXPR} THEN 1 ELSE 0 END) AS pendingReviewCases,
-              COALESCE((
-                SELECT SUM(pt.amount_paise) FROM payment_transactions pt
-                WHERE pt.decision = 'PAID' AND pt.payment_type = 'DAC'
-                  AND pt.case_id IN (
-                    SELECT c2.id FROM cases c2
-                    ${joinClause ? 'LEFT JOIN users u2 ON u2.id = c2.current_owner_id' : ''}
-                    WHERE c2.id = c.id
-                  )
-              ), 0) AS sample_ignore
+              COALESCE(SUM(CASE WHEN ${PENDING_REVIEW_CASE_EXPR} THEN c.principal_outstanding_paise ELSE 0 END), 0) AS pendingReviewPosPaise
        FROM cases c
        ${joinClause}
        WHERE ${scope.whereSql}
@@ -317,9 +343,12 @@ dashboardRouter.get('/management', requireRole('MANAGEMENT'), (req: AuthedReques
     totalPosPaise: Number(row.totalPosPaise || 0),
     paidCases: Number(row.paidCases || 0),
     paidPosPaise: Number(row.paidPosPaise || 0),
+    partiallyPaidCases: Number(row.partiallyPaidCases || 0),
+    partiallyPaidPosPaise: Number(row.partiallyPaidPosPaise || 0),
     unpaidCases: Number(row.unpaidCases || 0),
     unpaidPosPaise: Number(row.unpaidPosPaise || 0),
     pendingReviewCases: Number(row.pendingReviewCases || 0),
+    pendingReviewPosPaise: Number(row.pendingReviewPosPaise || 0),
   }));
 
   const recentBatches = db
@@ -342,17 +371,24 @@ dashboardRouter.get('/management', requireRole('MANAGEMENT'), (req: AuthedReques
       assignedPosPaise: Number(caseKpis.assignedPosPaise || 0),
       unassignedCases: Number(caseKpis.unassignedCases || 0),
       unassignedPosPaise: Number(caseKpis.unassignedPosPaise || 0),
-      paidCases: Number(caseKpis.paidCases || 0),
-      paidPosPaise: Number(caseKpis.paidPosPaise || 0),
+      paidCases: Number(caseKpis.fullySettledCases || 0),
+      paidPosPaise: Number(caseKpis.fullySettledPosPaise || 0),
+      fullySettledCases: Number(caseKpis.fullySettledCases || 0),
+      fullySettledPosPaise: Number(caseKpis.fullySettledPosPaise || 0),
+      partiallyPaidCases: Number(caseKpis.partiallyPaidCases || 0),
+      partiallyPaidPosPaise: Number(caseKpis.partiallyPaidPosPaise || 0),
       unpaidCases: Number(caseKpis.unpaidCases || 0),
       unpaidPosPaise: Number(caseKpis.unpaidPosPaise || 0),
       pendingSettlementReviewCases: Number(caseKpis.pendingSettlementReviewCases || 0),
       pendingSettlementReviewPosPaise: Number(caseKpis.pendingSettlementReviewPosPaise || 0),
+      discrepancyCasesCount: Number(caseKpis.discrepancyCasesCount || 0),
       readyToAssignCases: Number(caseKpis.readyToAssignCases || 0),
       readyToAssignPosPaise: Number(caseKpis.readyToAssignPosPaise || 0),
       releaseRequestsCount,
       rollbackCases: Number(caseKpis.rollbackCases || 0),
       rollbackPosPaise: Number(caseKpis.rollbackPosPaise || 0),
+      restrictedCases: Number(caseKpis.restrictedCases || 0),
+      restrictedPosPaise: Number(caseKpis.restrictedPosPaise || 0),
       totalDacPaise: Number(payKpis.totalDacPaise || 0),
       totalEcsPaise: Number(payKpis.totalEcsPaise || 0),
       totalSpecialPaise: Number(payKpis.totalSpecialPaise || 0),
@@ -506,8 +542,8 @@ const REPORT_CATALOG: ReportDef[] = [
   { key: 'city_bucket_collection', title: '9. City + Bucket Collection', category: 'Collection', description: 'Combined City x Bucket unique case POS with separate DAC, ECS, and Special totals.' },
   { key: 'ecs_city_bucket', title: '10. ECS by City and Bucket', category: 'Collection', description: 'Confirmed Paid ECS mandate collections grouped by city and bucket.' },
   { key: 'special_city_bucket', title: '11. Special by City and Bucket', category: 'Collection', description: 'Confirmed Paid Special/Settlement collections grouped by city and bucket.' },
-  { key: 'unpaid_city_bucket', title: '12. Unpaid Cases by City and Bucket', category: 'Lifecycle', description: 'Unique unpaid case count and POS exposure grouped by city and bucket.' },
-  { key: 'paid_city_bucket', title: '13. Paid Cases by City and Bucket', category: 'Lifecycle', description: 'Unique paid/partial/settled case count and POS grouped by city and bucket.' },
+  { key: 'unpaid_city_bucket', title: '12. Unsettled & Unpaid Cases by City and Bucket', category: 'Lifecycle', description: 'Unique unsettled cases (UNPAID, PARTIALLY_PAID, PENDING_SETTLEMENT_REVIEW) and POS exposure grouped by city and bucket.' },
+  { key: 'paid_city_bucket', title: '13. Fully Settled Cases by City and Bucket', category: 'Lifecycle', description: 'Unique Management-confirmed FULLY_SETTLED case count and POS grouped by city and bucket (partial payments excluded).' },
   { key: 'rollback_city_bucket', title: '14. Rollback by City and Bucket', category: 'Lifecycle', description: 'Post-settlement rollback exception cases and POS by city and bucket.' },
   { key: 'released_by_executive', title: '15. Released Cases by Executive', category: 'Lifecycle', description: 'Approved case releases grouped by previous executive and release reason.' },
   { key: 'ready_to_assign_ageing', title: '16. Ready-to-Assign Ageing', category: 'Lifecycle', description: 'Eligible pool cases waiting for shuffle ordered by release ageing.' },
@@ -548,13 +584,13 @@ reportsRouter.get('/intelligence', requireRole('MANAGEMENT'), (req: AuthedReques
     actionTarget?: string;
   }> = [];
 
-  // 1. City with highest unpaid POS (Verified Fact)
+  // 1. City with highest unsettled POS (Verified Fact)
   const topUnpaidCity = db
     .prepare(
       `SELECT COALESCE(NULLIF(c.city, ''), 'Unspecified') AS city,
               COUNT(*) AS cnt, COALESCE(SUM(c.principal_outstanding_paise), 0) AS pos
        FROM cases c
-       WHERE c.organization_id = ? AND c.client_id IN (${ph}) AND (NOT ${PAID_CASE_EXPR})
+       WHERE c.organization_id = ? AND c.client_id IN (${ph}) AND (NOT ${FULLY_SETTLED_EXPR})
        GROUP BY COALESCE(NULLIF(c.city, ''), 'Unspecified')
        ORDER BY pos DESC LIMIT 1`
     )
@@ -566,7 +602,7 @@ reportsRouter.get('/intelligence', requireRole('MANAGEMENT'), (req: AuthedReques
         .prepare(
           `SELECT c.agreement_id FROM cases c
            WHERE c.organization_id = ? AND c.client_id IN (${ph})
-             AND COALESCE(NULLIF(c.city, ''), 'Unspecified') = ? AND (NOT ${PAID_CASE_EXPR})
+             AND COALESCE(NULLIF(c.city, ''), 'Unspecified') = ? AND (NOT ${FULLY_SETTLED_EXPR})
            ORDER BY c.principal_outstanding_paise DESC LIMIT 30`
         )
         .all(orgId, ...scopeClients, topUnpaidCity.city) as { agreement_id: string }[]
@@ -575,8 +611,8 @@ reportsRouter.get('/intelligence', requireRole('MANAGEMENT'), (req: AuthedReques
     insights.push({
       id: 'top-unpaid-city',
       category: 'Verified Fact',
-      title: `Highest Unpaid POS Concentration: ${topUnpaidCity.city}`,
-      summary: `${topUnpaidCity.cnt} unpaid unique cases carry ₹${(topUnpaidCity.pos / 100).toLocaleString('en-IN', { minimumFractionDigits: 2 })} POS in ${topUnpaidCity.city}.`,
+      title: `Highest Unsettled POS Concentration: ${topUnpaidCity.city}`,
+      summary: `${topUnpaidCity.cnt} unsettled unique cases (excluding Management-confirmed FULLY_SETTLED) carry ₹${(topUnpaidCity.pos / 100).toLocaleString('en-IN', { minimumFractionDigits: 2 })} POS in ${topUnpaidCity.city}.`,
       metricValue: `${topUnpaidCity.cnt} cases`,
       agreementIds: aggs,
     });
@@ -796,6 +832,26 @@ reportsRouter.get('/intelligence', requireRole('MANAGEMENT'), (req: AuthedReques
     });
   }
 
+  const discrepancyCases = db
+    .prepare(
+      `SELECT agreement_id FROM cases
+       WHERE organization_id = ? AND client_id IN (${ph}) AND settlement_discrepancy_flag = 1
+       LIMIT 30`
+    )
+    .all(orgId, ...scopeClients) as { agreement_id: string }[];
+
+  if (discrepancyCases.length > 0) {
+    insights.push({
+      id: 'settlement-discrepancies',
+      category: 'Incomplete Data',
+      title: `Settlement Discrepancy Flags Awaiting Management Review`,
+      summary: `${discrepancyCases.length} FULLY_SETTLED case(s) recorded payment reversals or UNPAID overrides and require explicit Management settlement downgrade confirmation.`,
+      metricValue: `${discrepancyCases.length} flagged`,
+      agreementIds: discrepancyCases.map((r) => r.agreement_id),
+      actionTarget: 'payments',
+    });
+  }
+
   if (noContactActive.length > 0) {
     insights.push({
       id: 'low-contact-active',
@@ -827,6 +883,23 @@ function buildDateWhere(
     params.push(`${endDate}T23:59:59.999Z`);
   }
   return clauses.length ? `AND ${clauses.join(' AND ')}` : '';
+}
+
+/**
+ * Resolves the effective city or bucket for a case at pt.actual_payment_at
+ * using case_attributes_history so master updates never rewrite past collection attribution.
+ */
+function historicalAttrExpr(attr: 'city' | 'bucket'): string {
+  const fallbackCol = attr === 'city' ? 'c.city' : 'c.bucket';
+  return `COALESCE(NULLIF(COALESCE(
+    (SELECT ah.new_value FROM case_attributes_history ah
+     WHERE ah.case_id = c.id AND ah.attribute_name = '${attr}' AND ah.effective_from <= pt.actual_payment_at
+     ORDER BY ah.effective_from DESC, ah.id DESC LIMIT 1),
+    (SELECT ah.old_value FROM case_attributes_history ah
+     WHERE ah.case_id = c.id AND ah.attribute_name = '${attr}' AND ah.effective_from > pt.actual_payment_at
+     ORDER BY ah.effective_from ASC, ah.id ASC LIMIT 1),
+    ${fallbackCol}
+  ), ''), 'Unspecified')`;
 }
 
 function executeReport(
@@ -922,6 +995,7 @@ function executeReport(
       .all(...p) as Array<Record<string, unknown>>;
   } else if (reportKey === 'city_dac' || reportKey === 'bucket_dac') {
     const groupCol = reportKey === 'city_dac' ? 'city' : 'bucket';
+    const histExpr = historicalAttrExpr(groupCol);
     const p: (string | number)[] = [orgId, ...scopeClients];
     const dSql = buildDateWhere('pt.actual_payment_at', startDate, endDate, p);
     columns = [
@@ -933,7 +1007,7 @@ function executeReport(
     ];
     rows = db
       .prepare(
-        `SELECT COALESCE(NULLIF(c.${groupCol}, ''), 'Unspecified') AS ${groupCol},
+        `SELECT ${histExpr} AS ${groupCol},
                 SUM(CASE WHEN pt.decision = 'PAID' AND pt.payment_type = 'DAC' THEN 1 ELSE 0 END) AS dac_tx_count,
                 COALESCE(SUM(CASE WHEN pt.decision = 'PAID' AND pt.payment_type = 'DAC' THEN pt.amount_paise ELSE 0 END), 0) AS dac_paise,
                 COALESCE(SUM(CASE WHEN pt.decision = 'PAID' AND pt.payment_type = 'ECS' THEN pt.amount_paise ELSE 0 END), 0) AS ecs_paise,
@@ -942,7 +1016,7 @@ function executeReport(
          FROM payment_transactions pt
          JOIN cases c ON c.id = pt.case_id
          WHERE pt.organization_id = ? AND pt.client_id IN (${ph}) AND pt.decision = 'PAID' ${dSql}
-         GROUP BY COALESCE(NULLIF(c.${groupCol}, ''), 'Unspecified')
+         GROUP BY ${histExpr}
          ORDER BY dac_paise DESC`
       )
       .all(...p) as Array<Record<string, unknown>>;
@@ -973,6 +1047,7 @@ function executeReport(
       .all(...p) as Array<Record<string, unknown>>;
   } else if (reportKey === 'employee_city_collection' || reportKey === 'employee_bucket_collection') {
     const dim = reportKey === 'employee_city_collection' ? 'city' : 'bucket';
+    const histExpr = historicalAttrExpr(dim);
     const p: (string | number)[] = [orgId, ...scopeClients];
     const dSql = buildDateWhere('pt.actual_payment_at', startDate, endDate, p);
     columns = [
@@ -985,7 +1060,7 @@ function executeReport(
     rows = db
       .prepare(
         `SELECT COALESCE(u.name, 'Unattributed') AS executive_name,
-                COALESCE(NULLIF(c.${dim}, ''), 'Unspecified') AS ${dim},
+                ${histExpr} AS ${dim},
                 COALESCE(SUM(CASE WHEN pt.payment_type = 'DAC' THEN pt.amount_paise ELSE 0 END), 0) AS dac_paise,
                 COALESCE(SUM(CASE WHEN pt.payment_type = 'ECS' THEN pt.amount_paise ELSE 0 END), 0) AS ecs_paise,
                 COALESCE(SUM(CASE WHEN pt.payment_type = 'SPECIAL' THEN pt.amount_paise ELSE 0 END), 0) AS special_paise,
@@ -994,12 +1069,14 @@ function executeReport(
          JOIN cases c ON c.id = pt.case_id
          LEFT JOIN users u ON u.id = pt.attributed_owner_id
          WHERE pt.organization_id = ? AND pt.client_id IN (${ph}) AND pt.decision = 'PAID' ${dSql}
-         GROUP BY COALESCE(u.name, 'Unattributed'), COALESCE(NULLIF(c.${dim}, ''), 'Unspecified')
+         GROUP BY COALESCE(u.name, 'Unattributed'), ${histExpr}
          ORDER BY dac_paise DESC`
       )
       .all(...p) as Array<Record<string, unknown>>;
   } else if (reportKey === 'city_bucket_collection') {
-    // Separate unique-case POS aggregation + separate payment aggregation CTEs so POS is never multiplied!
+    // Separate unique-case POS aggregation + separate historical-attribute payment aggregation CTEs
+    const histCityExpr = historicalAttrExpr('city');
+    const histBucketExpr = historicalAttrExpr('bucket');
     const p: (string | number)[] = [orgId, ...scopeClients, orgId, ...scopeClients];
     const dSql = buildDateWhere('pt.actual_payment_at', startDate, endDate, p);
     columns = [
@@ -1024,15 +1101,16 @@ function executeReport(
            GROUP BY COALESCE(NULLIF(c.city, ''), 'Unspecified'), COALESCE(NULLIF(c.bucket, ''), 'Unspecified')
          ),
          pay_agg AS (
-           SELECT COALESCE(NULLIF(c.city, ''), 'Unspecified') AS city,
-                  COALESCE(NULLIF(c.bucket, ''), 'Unspecified') AS bucket,
+           SELECT ${histCityExpr} AS city,
+                  ${histBucketExpr} AS bucket,
                   COALESCE(SUM(CASE WHEN pt.payment_type = 'DAC' THEN pt.amount_paise ELSE 0 END), 0) AS dac_paise,
                   COALESCE(SUM(CASE WHEN pt.payment_type = 'ECS' THEN pt.amount_paise ELSE 0 END), 0) AS ecs_paise,
-                  COALESCE(SUM(CASE WHEN pt.payment_type = 'SPECIAL' THEN pt.amount_paise ELSE 0 END), 0) AS special_paise
+                  COALESCE(SUM(CASE WHEN pt.payment_type = 'SPECIAL' THEN pt.amount_paise ELSE 0 END), 0) AS special_paise,
+                  GROUP_CONCAT(DISTINCT pt.agreement_id) AS agg_csv
            FROM payment_transactions pt
            JOIN cases c ON c.id = pt.case_id
            WHERE pt.organization_id = ? AND pt.client_id IN (${ph}) AND pt.decision = 'PAID' ${dSql}
-           GROUP BY COALESCE(NULLIF(c.city, ''), 'Unspecified'), COALESCE(NULLIF(c.bucket, ''), 'Unspecified')
+           GROUP BY ${histCityExpr}, ${histBucketExpr}
          )
          SELECT ca.city, ca.bucket, ca.case_count, ca.pos_paise,
                 COALESCE(pa.dac_paise, 0) AS dac_paise,
@@ -1041,11 +1119,18 @@ function executeReport(
                 ca.agg_csv
          FROM case_agg ca
          LEFT JOIN pay_agg pa ON pa.city = ca.city AND pa.bucket = ca.bucket
-         ORDER BY ca.pos_paise DESC`
+         UNION ALL
+         SELECT pa.city, pa.bucket, 0 AS case_count, 0 AS pos_paise,
+                pa.dac_paise, pa.ecs_paise, pa.special_paise, pa.agg_csv
+         FROM pay_agg pa
+         WHERE NOT EXISTS (SELECT 1 FROM case_agg ca WHERE ca.city = pa.city AND ca.bucket = pa.bucket)
+         ORDER BY pos_paise DESC, dac_paise DESC`
       )
       .all(...p) as Array<Record<string, unknown>>;
   } else if (reportKey === 'ecs_city_bucket' || reportKey === 'special_city_bucket') {
     const pType = reportKey === 'ecs_city_bucket' ? 'ECS' : 'SPECIAL';
+    const histCityExpr = historicalAttrExpr('city');
+    const histBucketExpr = historicalAttrExpr('bucket');
     const p: (string | number)[] = [orgId, ...scopeClients, pType];
     const dSql = buildDateWhere('pt.actual_payment_at', startDate, endDate, p);
     columns = [
@@ -1056,27 +1141,54 @@ function executeReport(
     ];
     rows = db
       .prepare(
-        `SELECT COALESCE(NULLIF(c.city, ''), 'Unspecified') AS city,
-                COALESCE(NULLIF(c.bucket, ''), 'Unspecified') AS bucket,
+        `SELECT ${histCityExpr} AS city,
+                ${histBucketExpr} AS bucket,
                 COUNT(*) AS tx_count,
                 COALESCE(SUM(pt.amount_paise), 0) AS amount_paise,
                 GROUP_CONCAT(DISTINCT pt.agreement_id) AS agg_csv
          FROM payment_transactions pt
          JOIN cases c ON c.id = pt.case_id
          WHERE pt.organization_id = ? AND pt.client_id IN (${ph}) AND pt.decision = 'PAID' AND pt.payment_type = ? ${dSql}
-         GROUP BY COALESCE(NULLIF(c.city, ''), 'Unspecified'), COALESCE(NULLIF(c.bucket, ''), 'Unspecified')
+         GROUP BY ${histCityExpr}, ${histBucketExpr}
          ORDER BY amount_paise DESC`
       )
       .all(...p) as Array<Record<string, unknown>>;
-  } else if (reportKey === 'unpaid_city_bucket' || reportKey === 'paid_city_bucket') {
-    const filterExpr = reportKey === 'paid_city_bucket' ? PAID_CASE_EXPR : `(NOT ${PAID_CASE_EXPR})`;
+  } else if (reportKey === 'unpaid_city_bucket') {
     const p: (string | number)[] = [orgId, ...scopeClients];
     const dSql = buildDateWhere('c.created_at', startDate, endDate, p);
     columns = [
       { key: 'city', label: 'City', type: 'text' },
       { key: 'bucket', label: 'Bucket', type: 'text' },
-      { key: 'case_count', label: 'Unique Cases', type: 'number' },
-      { key: 'pos_paise', label: 'Unique POS', type: 'money' },
+      { key: 'case_count', label: 'Unsettled Cases', type: 'number' },
+      { key: 'unpaid_cases', label: 'UNPAID Cases', type: 'number' },
+      { key: 'partially_paid_cases', label: 'PARTIALLY_PAID', type: 'number' },
+      { key: 'pending_settlement_cases', label: 'Pending Review', type: 'number' },
+      { key: 'pos_paise', label: 'Unique POS Exposure', type: 'money' },
+    ];
+    rows = db
+      .prepare(
+        `SELECT COALESCE(NULLIF(c.city, ''), 'Unspecified') AS city,
+                COALESCE(NULLIF(c.bucket, ''), 'Unspecified') AS bucket,
+                COUNT(*) AS case_count,
+                SUM(CASE WHEN ${UNPAID_CASE_EXPR} THEN 1 ELSE 0 END) AS unpaid_cases,
+                SUM(CASE WHEN ${PARTIALLY_PAID_EXPR} THEN 1 ELSE 0 END) AS partially_paid_cases,
+                SUM(CASE WHEN ${PENDING_SETTLEMENT_EXPR} THEN 1 ELSE 0 END) AS pending_settlement_cases,
+                COALESCE(SUM(c.principal_outstanding_paise), 0) AS pos_paise,
+                GROUP_CONCAT(c.agreement_id) AS agg_csv
+         FROM cases c
+         WHERE c.organization_id = ? AND c.client_id IN (${ph}) AND (NOT ${FULLY_SETTLED_EXPR}) ${dSql}
+         GROUP BY COALESCE(NULLIF(c.city, ''), 'Unspecified'), COALESCE(NULLIF(c.bucket, ''), 'Unspecified')
+         ORDER BY pos_paise DESC`
+      )
+      .all(...p) as Array<Record<string, unknown>>;
+  } else if (reportKey === 'paid_city_bucket') {
+    const p: (string | number)[] = [orgId, ...scopeClients];
+    const dSql = buildDateWhere('c.created_at', startDate, endDate, p);
+    columns = [
+      { key: 'city', label: 'City', type: 'text' },
+      { key: 'bucket', label: 'Bucket', type: 'text' },
+      { key: 'case_count', label: 'Fully Settled Cases', type: 'number' },
+      { key: 'pos_paise', label: 'Settled POS', type: 'money' },
     ];
     rows = db
       .prepare(
@@ -1086,7 +1198,7 @@ function executeReport(
                 COALESCE(SUM(c.principal_outstanding_paise), 0) AS pos_paise,
                 GROUP_CONCAT(c.agreement_id) AS agg_csv
          FROM cases c
-         WHERE c.organization_id = ? AND c.client_id IN (${ph}) AND ${filterExpr} ${dSql}
+         WHERE c.organization_id = ? AND c.client_id IN (${ph}) AND ${FULLY_SETTLED_EXPR} ${dSql}
          GROUP BY COALESCE(NULLIF(c.city, ''), 'Unspecified'), COALESCE(NULLIF(c.bucket, ''), 'Unspecified')
          ORDER BY pos_paise DESC`
       )
@@ -1120,24 +1232,40 @@ function executeReport(
     columns = [
       { key: 'previous_executive', label: 'Previous Executive', type: 'text' },
       { key: 'release_reason', label: 'Release Reason', type: 'text' },
-      { key: 'released_cases', label: 'Released Cases', type: 'number' },
-      { key: 'pos_paise', label: 'Released POS', type: 'money' },
+      { key: 'release_events', label: 'Release Events', type: 'number' },
+      { key: 'released_cases', label: 'Unique Cases', type: 'number' },
+      { key: 'pos_paise', label: 'Unique Released POS', type: 'money' },
     ];
     rows = db
       .prepare(
-        `SELECT u.name AS previous_executive, rh.release_reason,
-                COUNT(*) AS released_cases,
+        `WITH ev AS (
+           SELECT rh.previous_owner_id, rh.release_reason,
+                  COUNT(*) AS release_events
+           FROM case_release_history rh
+           WHERE rh.organization_id = ? AND rh.client_id IN (${ph}) ${dSql}
+           GROUP BY rh.previous_owner_id, rh.release_reason
+         ),
+         uniq AS (
+           SELECT DISTINCT rh.previous_owner_id, rh.release_reason, rh.case_id
+           FROM case_release_history rh
+           WHERE rh.organization_id = ? AND rh.client_id IN (${ph}) ${dSql}
+         )
+         SELECT u.name AS previous_executive, uniq.release_reason,
+                ev.release_events,
+                COUNT(uniq.case_id) AS released_cases,
                 COALESCE(SUM(c.principal_outstanding_paise), 0) AS pos_paise,
                 GROUP_CONCAT(c.agreement_id) AS agg_csv
-         FROM case_release_history rh
-         JOIN cases c ON c.id = rh.case_id
-         JOIN users u ON u.id = rh.previous_owner_id
-         WHERE rh.organization_id = ? AND rh.client_id IN (${ph}) ${dSql}
-         GROUP BY u.name, rh.release_reason
+         FROM uniq
+         JOIN cases c ON c.id = uniq.case_id
+         JOIN users u ON u.id = uniq.previous_owner_id
+         JOIN ev ON ev.previous_owner_id = uniq.previous_owner_id AND ev.release_reason = uniq.release_reason
+         GROUP BY u.name, uniq.release_reason, ev.release_events
          ORDER BY released_cases DESC`
       )
-      .all(...p) as Array<Record<string, unknown>>;
+      .all(...p, ...p) as Array<Record<string, unknown>>;
   } else if (reportKey === 'ready_to_assign_ageing') {
+    const p: (string | number)[] = [orgId, ...scopeClients];
+    const dSql = buildDateWhere('COALESCE(rh.released_at, c.updated_at)', startDate, endDate, p);
     columns = [
       { key: 'agreement_id', label: 'Agreement ID', type: 'text' },
       { key: 'customer_name', label: 'Customer', type: 'text' },
@@ -1157,10 +1285,10 @@ function executeReport(
          FROM cases c
          LEFT JOIN case_release_history rh ON rh.id = (SELECT MAX(id) FROM case_release_history WHERE case_id = c.id)
          LEFT JOIN users prev_u ON prev_u.id = rh.previous_owner_id
-         WHERE c.organization_id = ? AND c.client_id IN (${ph}) AND c.case_status = 'Ready to Assign'
+         WHERE c.organization_id = ? AND c.client_id IN (${ph}) AND c.case_status = 'Ready to Assign' ${dSql}
          ORDER BY COALESCE(rh.released_at, c.updated_at) ASC`
       )
-      .all(orgId, ...scopeClients) as Array<Record<string, unknown>>;
+      .all(...p) as Array<Record<string, unknown>>;
     rows = raw.map((r) => ({
       ...r,
       days_in_pool: Math.max(
@@ -1279,6 +1407,8 @@ function executeReport(
       )
       .all(...p) as Array<Record<string, unknown>>;
   } else if (reportKey === 'executive_workload_comparison') {
+    const payParams: (string | number)[] = [orgId, ...scopeClients];
+    const payDateSql = buildDateWhere('pt.actual_payment_at', startDate, endDate, payParams);
     columns = [
       { key: 'executive_name', label: 'Executive', type: 'text' },
       { key: 'active_cases', label: 'Active Cases', type: 'number' },
@@ -1305,7 +1435,7 @@ function executeReport(
                   COALESCE(SUM(CASE WHEN pt.payment_type = 'ECS' THEN pt.amount_paise ELSE 0 END), 0) AS ecs_paise,
                   COALESCE(SUM(CASE WHEN pt.payment_type = 'SPECIAL' THEN pt.amount_paise ELSE 0 END), 0) AS special_paise
            FROM payment_transactions pt
-           WHERE pt.organization_id = ? AND pt.client_id IN (${ph}) AND pt.decision = 'PAID'
+           WHERE pt.organization_id = ? AND pt.client_id IN (${ph}) AND pt.decision = 'PAID' ${payDateSql}
            GROUP BY pt.attributed_owner_id
          )
          SELECT u.name AS executive_name,
@@ -1323,8 +1453,10 @@ function executeReport(
          WHERE u.organization_id = ? AND u.role_code = 'EMPLOYEE' AND u.is_active = 1
          ORDER BY active_pos_paise DESC`
       )
-      .all(orgId, ...scopeClients, orgId, ...scopeClients, orgId) as Array<Record<string, unknown>>;
+      .all(orgId, ...scopeClients, ...payParams, orgId) as Array<Record<string, unknown>>;
   } else if (reportKey === 'allocation_gap_analysis') {
+    const p: (string | number)[] = [orgId, ...scopeClients];
+    const dSql = buildDateWhere('c.created_at', startDate, endDate, p);
     columns = [
       { key: 'city', label: 'City', type: 'text' },
       { key: 'bucket', label: 'Bucket', type: 'text' },
@@ -1343,18 +1475,18 @@ function executeReport(
                 COALESCE(SUM(CASE WHEN c.current_owner_id IS NULL AND c.case_status IN ('Unassigned', 'Ready to Assign') THEN c.principal_outstanding_paise ELSE 0 END), 0) AS gap_pos_paise,
                 GROUP_CONCAT(CASE WHEN c.current_owner_id IS NULL THEN c.agreement_id END) AS agg_csv
          FROM cases c
-         WHERE c.organization_id = ? AND c.client_id IN (${ph})
+         WHERE c.organization_id = ? AND c.client_id IN (${ph}) ${dSql}
          GROUP BY COALESCE(NULLIF(c.city, ''), 'Unspecified'), COALESCE(NULLIF(c.bucket, ''), 'Unspecified')
          HAVING gap_pos_paise > 0 OR unassigned_cases > 0
          ORDER BY gap_pos_paise DESC`
       )
-      .all(orgId, ...scopeClients) as Array<Record<string, unknown>>;
+      .all(...p) as Array<Record<string, unknown>>;
   }
 
   const normalizedRows = rows.map((r) => {
     const aggStr = r.agg_csv ? String(r.agg_csv) : '';
     const agreementIds = aggStr
-      ? Array.from(new Set(aggStr.split(',').filter(Boolean))).slice(0, 60)
+      ? Array.from(new Set(aggStr.split(',').filter(Boolean))).slice(0, 500)
       : [];
     const copy = { ...r };
     delete copy.agg_csv;
@@ -1384,18 +1516,13 @@ reportsRouter.get('/:reportKey/export.csv', requireRole('MANAGEMENT'), (req: Aut
     return;
   }
 
-  const esc = (v: unknown) => {
-    const s = String(v ?? '');
-    return s.includes(',') || s.includes('"') || s.includes('\n') ? `"${s.replace(/"/g, '""')}"` : s;
-  };
-
-  const header = result.columns.map((c) => esc(c.label)).join(',');
+  const header = result.columns.map((c) => sanitizeCsvCell(c.label)).join(',');
   const lines = result.rows.map((r) =>
     result.columns
       .map((c) => {
         const val = (r as Record<string, unknown>)[c.key];
-        if (c.type === 'money') return esc((Number(val || 0) / 100).toFixed(2));
-        return esc(val);
+        if (c.type === 'money') return sanitizeCsvCell((Number(val || 0) / 100).toFixed(2));
+        return sanitizeCsvCell(val);
       })
       .join(',')
   );

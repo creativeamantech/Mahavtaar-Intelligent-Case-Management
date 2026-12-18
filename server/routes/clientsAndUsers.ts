@@ -1,10 +1,13 @@
 import { Router } from 'express';
 import { db, nowUtcIso, parseAmountToPaise, withTransaction } from '../db.ts';
 import {
+  checkRateLimit,
   getAuthorizedClientIds,
   hashPassword,
   requireAuth,
   requireRole,
+  revokeAllUserSessions,
+  verifyPassword,
 } from '../security.ts';
 import type { AuthedRequest } from '../security.ts';
 import { auditFromReq } from '../audit.ts';
@@ -415,6 +418,14 @@ clientsAndUsersRouter.patch('/users/:id', requireRole('MANAGEMENT'), (req: Authe
     }
 
     if (
+      Boolean(password) ||
+      cleanRole !== existing.role_code ||
+      activeFlag !== Number(existing.is_active)
+    ) {
+      revokeAllUserSessions(targetUserId);
+    }
+
+    if (
       max_active_cases !== undefined ||
       max_active_pos !== undefined ||
       default_weight !== undefined ||
@@ -576,4 +587,234 @@ clientsAndUsersRouter.get('/audit', requireRole('MANAGEMENT'), (req: AuthedReque
     .all(...params, pageSize, (page - 1) * pageSize);
 
   res.json({ rows, total, page, pageSize });
+});
+
+// --- ORGANIZATION PROFILE ---
+
+clientsAndUsersRouter.get('/organizations/current', (req: AuthedRequest, res) => {
+  const org = db
+    .prepare('SELECT id, name, code, is_demo, created_at, updated_at FROM organizations WHERE id = ?')
+    .get(req.user!.organization_id);
+  if (!org) {
+    res.status(404).json({ error: 'Organization not found.' });
+    return;
+  }
+  res.json({ organization: org });
+});
+
+clientsAndUsersRouter.patch('/organizations/current', requireRole('MANAGEMENT'), (req: AuthedRequest, res) => {
+  const name = String(req.body?.name || '').trim();
+  if (!name) {
+    res.status(400).json({ error: 'Organization name cannot be blank.' });
+    return;
+  }
+  const orgId = req.user!.organization_id;
+  const prev = db.prepare('SELECT name FROM organizations WHERE id = ?').get(orgId) as { name: string } | undefined;
+  const now = nowUtcIso();
+
+  db.prepare('UPDATE organizations SET name = ?, updated_at = ? WHERE id = ?').run(name, now, orgId);
+
+  auditFromReq(req, {
+    action: 'ORGANIZATION_UPDATED',
+    entityType: 'organization',
+    entityId: orgId,
+    before: prev,
+    after: { name },
+  });
+
+  const updated = db
+    .prepare('SELECT id, name, code, is_demo, created_at, updated_at FROM organizations WHERE id = ?')
+    .get(orgId);
+  res.json({ organization: updated });
+});
+
+// --- CLIENT SETTINGS ---
+
+clientsAndUsersRouter.get('/clients/:id/settings', requireRole('MANAGEMENT'), (req: AuthedRequest, res) => {
+  const clientId = Number(req.params.id);
+  const orgId = req.user!.organization_id;
+  const client = db
+    .prepare('SELECT id, name, code FROM clients WHERE id = ? AND organization_id = ?')
+    .get(clientId, orgId);
+  if (!client) {
+    res.status(404).json({ error: 'Client not found.' });
+    return;
+  }
+
+  const rows = db
+    .prepare('SELECT setting_key, setting_value_json, updated_at FROM client_settings WHERE client_id = ? AND organization_id = ?')
+    .all(clientId, orgId) as Array<{ setting_key: string; setting_value_json: string; updated_at: string }>;
+
+  const settings: Record<string, unknown> = {};
+  for (const r of rows) {
+    settings[r.setting_key] = JSON.parse(r.setting_value_json);
+  }
+  res.json({ client, settings });
+});
+
+clientsAndUsersRouter.put('/clients/:id/settings', requireRole('MANAGEMENT'), (req: AuthedRequest, res) => {
+  const clientId = Number(req.params.id);
+  const orgId = req.user!.organization_id;
+  const client = db
+    .prepare('SELECT id FROM clients WHERE id = ? AND organization_id = ?')
+    .get(clientId, orgId);
+  if (!client) {
+    res.status(404).json({ error: 'Client not found.' });
+    return;
+  }
+
+  const key = String(req.body?.key || '').trim();
+  const value = req.body?.value;
+  if (!key) {
+    res.status(400).json({ error: 'Client setting key is required.' });
+    return;
+  }
+
+  const prev = db
+    .prepare('SELECT setting_value_json FROM client_settings WHERE client_id = ? AND setting_key = ?')
+    .get(clientId, key) as { setting_value_json: string } | undefined;
+
+  const now = nowUtcIso();
+  db.prepare(
+    `INSERT INTO client_settings (organization_id, client_id, setting_key, setting_value_json, updated_at)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(client_id, setting_key) DO UPDATE SET
+       setting_value_json = excluded.setting_value_json,
+       updated_at = excluded.updated_at`
+  ).run(orgId, clientId, key, JSON.stringify(value ?? null), now);
+
+  auditFromReq(req, {
+    clientId,
+    action: 'CLIENT_SETTING_UPDATED',
+    entityType: 'client_setting',
+    entityId: `${clientId}:${key}`,
+    before: prev ? JSON.parse(prev.setting_value_json) : null,
+    after: value,
+  });
+
+  res.json({ ok: true });
+});
+
+// --- SANITIZED ORGANIZATION BACKUP EXPORT ---
+
+clientsAndUsersRouter.get('/settings/backup.db', requireRole('MANAGEMENT'), (_req: AuthedRequest, res) => {
+  res.status(410).json({
+    error: 'Raw database binary export is disabled for security. Use POST /api/v1/settings/export-org-backup with password confirmation.',
+  });
+});
+
+clientsAndUsersRouter.post('/settings/export-org-backup', requireRole('MANAGEMENT'), (req: AuthedRequest, res) => {
+  const userId = req.user!.id;
+  const orgId = req.user!.organization_id;
+
+  if (!checkRateLimit('org_backup_export', String(userId), 5, 60_000)) {
+    res.status(429).json({ error: 'Too many backup export requests. Please wait one minute.' });
+    return;
+  }
+
+  const currentPassword = String(req.body?.currentPassword || '');
+  if (!currentPassword) {
+    res.status(400).json({ error: 'Current password confirmation is required to export organization backup.' });
+    return;
+  }
+
+  const userRow = db
+    .prepare('SELECT password_hash FROM users WHERE id = ? AND organization_id = ?')
+    .get(userId, orgId) as { password_hash: string } | undefined;
+
+  if (!userRow || !verifyPassword(currentPassword, userRow.password_hash)) {
+    res.status(401).json({ error: 'Invalid password confirmation.' });
+    return;
+  }
+
+  const payload = {
+    exported_at: nowUtcIso(),
+    schema_version: '2026.1',
+    organization: db
+      .prepare('SELECT id, name, code, is_demo, created_at, updated_at FROM organizations WHERE id = ?')
+      .get(orgId),
+    clients: db
+      .prepare('SELECT id, organization_id, name, code, contact_email, is_active, created_at, updated_at FROM clients WHERE organization_id = ?')
+      .all(orgId),
+    users: db
+      .prepare(
+        'SELECT id, organization_id, name, email, role_code, mobile_number, city, is_active, created_at, updated_at FROM users WHERE organization_id = ?'
+      )
+      .all(orgId),
+    user_client_permissions: db
+      .prepare('SELECT id, organization_id, user_id, client_id, can_view, can_manage, created_at FROM user_client_permissions WHERE organization_id = ?')
+      .all(orgId),
+    executive_capacity_settings: db
+      .prepare('SELECT * FROM executive_capacity_settings WHERE organization_id = ?')
+      .all(orgId),
+    system_settings: db
+      .prepare('SELECT * FROM system_settings WHERE organization_id = ?')
+      .all(orgId),
+    client_settings: db
+      .prepare('SELECT * FROM client_settings WHERE organization_id = ?')
+      .all(orgId),
+    cases: db.prepare('SELECT * FROM cases WHERE organization_id = ?').all(orgId),
+    case_attributes_history: db.prepare('SELECT * FROM case_attributes_history WHERE organization_id = ?').all(orgId),
+    case_ownership_history: db.prepare('SELECT * FROM case_ownership_history WHERE organization_id = ?').all(orgId),
+    case_feedback: db.prepare('SELECT * FROM case_feedback WHERE organization_id = ?').all(orgId),
+    case_status_history: db.prepare('SELECT * FROM case_status_history WHERE organization_id = ?').all(orgId),
+    case_notes: db.prepare('SELECT * FROM case_notes WHERE organization_id = ?').all(orgId),
+    case_documents_metadata: db.prepare('SELECT * FROM case_documents WHERE organization_id = ?').all(orgId),
+    case_release_requests: db.prepare('SELECT * FROM case_release_requests WHERE organization_id = ?').all(orgId),
+    case_release_history: db.prepare('SELECT * FROM case_release_history WHERE organization_id = ?').all(orgId),
+    case_transfer_requests: db.prepare('SELECT * FROM case_transfer_requests WHERE organization_id = ?').all(orgId),
+    case_transfer_request_items: db
+      .prepare(
+        `SELECT i.* FROM case_transfer_request_items i
+         JOIN case_transfer_requests r ON r.id = i.transfer_request_id
+         WHERE r.organization_id = ?`
+      )
+      .all(orgId),
+    allocation_strategies: db.prepare('SELECT * FROM allocation_strategies WHERE organization_id = ?').all(orgId),
+    allocation_batches: db.prepare('SELECT * FROM allocation_batches WHERE organization_id = ?').all(orgId),
+    allocation_batch_items: db
+      .prepare(
+        `SELECT i.* FROM allocation_batch_items i
+         JOIN allocation_batches b ON b.id = i.batch_id
+         WHERE b.organization_id = ?`
+      )
+      .all(orgId),
+    allocation_batch_errors: db
+      .prepare(
+        `SELECT e.* FROM allocation_batch_errors e
+         JOIN allocation_batches b ON b.id = e.batch_id
+         WHERE b.organization_id = ?`
+      )
+      .all(orgId),
+    payment_transactions: db.prepare('SELECT * FROM payment_transactions WHERE organization_id = ?').all(orgId),
+    payment_reversals: db
+      .prepare(
+        `SELECT r.* FROM payment_reversals r
+         JOIN payment_transactions p ON p.id = r.payment_transaction_id
+         WHERE p.organization_id = ?`
+      )
+      .all(orgId),
+    payment_decisions: db
+      .prepare(
+        `SELECT d.* FROM payment_decisions d
+         JOIN payment_transactions p ON p.id = d.payment_transaction_id
+         WHERE p.organization_id = ?`
+      )
+      .all(orgId),
+    case_settlements: db.prepare('SELECT * FROM case_settlements WHERE organization_id = ?').all(orgId),
+    case_settlement_events: db.prepare('SELECT * FROM case_settlement_events WHERE organization_id = ?').all(orgId),
+    rollback_cases: db.prepare('SELECT * FROM rollback_cases WHERE organization_id = ?').all(orgId),
+    audit_logs: db.prepare('SELECT * FROM audit_logs WHERE organization_id = ?').all(orgId),
+  };
+
+  auditFromReq(req, {
+    action: 'ORG_SANITIZED_BACKUP_EXPORTED',
+    entityType: 'organization',
+    entityId: orgId,
+  });
+
+  const stamp = nowUtcIso().slice(0, 10);
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="mahavtaar_org_${orgId}_backup_${stamp}.json"`);
+  res.send(JSON.stringify(payload, null, 2));
 });

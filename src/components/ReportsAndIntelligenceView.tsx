@@ -2,12 +2,13 @@ import React, { useEffect, useState } from 'react';
 import { BarChart3, Download, Sparkles, ArrowUpRight, RefreshCw } from 'lucide-react';
 import { apiFetch, downloadWithAuth } from '../lib/api';
 import { formatIstDateTime, formatNumber, formatPaise } from '../lib/format';
+import type { CaseFilterState } from '../types';
 import type { NavSection } from './LayoutShell';
 
 interface ReportsAndIntelligenceViewProps {
   selectedClientId: number | null;
   onNavigate: (nav: NavSection) => void;
-  onDrillToCases: (filter: { search?: string }) => void;
+  onDrillToCases: (filter: CaseFilterState) => void;
 }
 
 interface ReportDef {
@@ -201,7 +202,7 @@ export const ReportsAndIntelligenceView: React.FC<ReportsAndIntelligenceViewProp
                 </div>
                 <button
                   onClick={() => downloadWithAuth(exportCsvUrl(), `mahavtaar_${selectedKey}.csv`)}
-                  className="px-3 py-1.5 text-xs font-medium text-slate-700 border border-slate-300 hover:bg-slate-50 rounded-md flex items-center gap-1.5 cursor-pointer whitespace-nowrap self-start"
+                  className="px-3 py-1.5 text-xs font-medium text-slate-700 border border-slate-300 hover:bg-slate-50 rounded-md flex items-center gap-1.5 cursor-pointer whitespace-nowrap self-start shrink-0"
                 >
                   <Download className="w-3.5 h-3.5" />
                   <span>Export CSV</span>
@@ -242,17 +243,25 @@ export const ReportsAndIntelligenceView: React.FC<ReportsAndIntelligenceViewProp
             </div>
 
             {expandedAggs && expandedAggs.length > 0 && (
-              <div className="bg-blue-50 border border-blue-200 rounded-lg p-3.5 space-y-2">
-                <div className="flex items-center justify-between text-xs">
+              <div className="bg-blue-50 border border-blue-200 rounded-lg p-3.5 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                   <span className="font-semibold text-blue-900">
-                    Supporting Agreement IDs ({expandedAggs.length} shown) — click any ID to inspect Case Register
+                    Supporting Agreement IDs ({expandedAggs.length} shown) — click any ID or open all in Register
                   </span>
-                  <button
-                    onClick={() => setExpandedAggs(null)}
-                    className="text-blue-700 hover:underline cursor-pointer"
-                  >
-                    Hide
-                  </button>
+                  <div className="flex items-center gap-3">
+                    <button
+                      onClick={() => onDrillToCases({ agreementIds: expandedAggs })}
+                      className="px-2.5 py-1 bg-blue-700 hover:bg-blue-800 text-white text-xs font-medium rounded cursor-pointer whitespace-nowrap shrink-0"
+                    >
+                      Open All Matching Cases in Register
+                    </button>
+                    <button
+                      onClick={() => setExpandedAggs(null)}
+                      className="text-blue-700 hover:underline cursor-pointer"
+                    >
+                      Hide
+                    </button>
+                  </div>
                 </div>
                 <div className="flex flex-wrap gap-1.5">
                   {expandedAggs.map((aid) => (
@@ -315,7 +324,7 @@ export const ReportsAndIntelligenceView: React.FC<ReportsAndIntelligenceViewProp
                                 c.type === 'money' || c.type === 'number'
                                   ? 'text-right font-mono tabular-nums text-slate-900'
                                   : c.type === 'date'
-                                    ? 'font-mono text-slate-600'
+                                    ? 'font-mono tabular-nums text-slate-600'
                                     : 'font-medium text-slate-800'
                               }`}
                             >
@@ -324,12 +333,20 @@ export const ReportsAndIntelligenceView: React.FC<ReportsAndIntelligenceViewProp
                           ))}
                           <td className="px-3 py-2 text-right whitespace-nowrap">
                             {r.agreementIds && r.agreementIds.length > 0 ? (
-                              <button
-                                onClick={() => setExpandedAggs(r.agreementIds || [])}
-                                className="text-xs font-medium text-blue-700 hover:text-blue-900 cursor-pointer"
-                              >
-                                {r.agreementIds.length} Agreement(s)
-                              </button>
+                              <div className="inline-flex items-center gap-2">
+                                <button
+                                  onClick={() => setExpandedAggs(r.agreementIds || [])}
+                                  className="text-xs font-medium text-blue-700 hover:underline cursor-pointer"
+                                >
+                                  {r.agreementIds.length} ID(s)
+                                </button>
+                                <button
+                                  onClick={() => onDrillToCases({ agreementIds: r.agreementIds })}
+                                  className="text-xs font-medium text-slate-700 hover:text-blue-700 border border-slate-200 px-2 py-0.5 rounded cursor-pointer"
+                                >
+                                  Open
+                                </button>
+                              </div>
                             ) : (
                               <span className="text-xs text-slate-400">—</span>
                             )}
@@ -379,21 +396,33 @@ export const ReportsAndIntelligenceView: React.FC<ReportsAndIntelligenceViewProp
                       <span className={`font-bold uppercase tracking-wide ${catClass}`}>
                         {ins.category}
                       </span>
-                      <span className="font-mono font-semibold text-slate-700">{ins.metricValue}</span>
+                      <span className="font-mono tabular-nums font-semibold text-slate-700">
+                        {ins.metricValue}
+                      </span>
                     </div>
 
                     <h3 className="text-sm font-semibold text-slate-900">{ins.title}</h3>
                     <p className="text-xs text-slate-600 leading-relaxed">{ins.summary}</p>
 
-                    <div className="pt-2 border-t border-slate-100 flex items-center justify-between gap-2 text-xs">
-                      <button
-                        onClick={() => setExpandedInsight(isOpen ? null : ins.id)}
-                        className="font-medium text-blue-700 hover:underline cursor-pointer"
-                      >
-                        {isOpen
-                          ? 'Hide Supporting Agreements'
-                          : `View Supporting Agreements (${ins.agreementIds.length})`}
-                      </button>
+                    <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div className="flex items-center gap-3">
+                        <button
+                          onClick={() => setExpandedInsight(isOpen ? null : ins.id)}
+                          className="font-medium text-blue-700 hover:underline cursor-pointer"
+                        >
+                          {isOpen
+                            ? 'Hide IDs'
+                            : `View Supporting IDs (${ins.agreementIds.length})`}
+                        </button>
+                        {ins.agreementIds.length > 0 && (
+                          <button
+                            onClick={() => onDrillToCases({ agreementIds: ins.agreementIds })}
+                            className="font-medium text-slate-800 hover:text-blue-700 border border-slate-200 px-2 py-0.5 rounded cursor-pointer whitespace-nowrap"
+                          >
+                            Open Matching Cases in Register
+                          </button>
+                        )}
+                      </div>
 
                       {ins.actionTarget && (
                         <button

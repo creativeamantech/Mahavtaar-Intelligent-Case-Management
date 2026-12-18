@@ -189,7 +189,7 @@ export function loadDemoPortfolio(
             approximate_foreclosure_amount_paise, current_owner_id, case_status,
             settlement_status, is_locked, case_age_days, version, last_feedback,
             last_contact_at, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Unsettled', 0, ?, 1, ?, ?, ?, ?)`
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'UNPAID', 0, ?, 1, ?, ?, ?, ?)`
         )
         .run(
           organizationId,
@@ -308,7 +308,7 @@ export function loadDemoPortfolio(
             c.oh_id ? Number(c.oh_id) : null,
             now
           );
-          db.prepare("UPDATE cases SET settlement_status = 'Partial Payment', updated_at = ? WHERE id = ?").run(
+          db.prepare("UPDATE cases SET settlement_status = 'PARTIALLY_PAID', updated_at = ? WHERE id = ?").run(
             now,
             Number(c.id)
           );
@@ -330,12 +330,12 @@ export function loadDemoPortfolio(
             c.oh_id ? Number(c.oh_id) : null,
             now
           );
-          db.prepare("UPDATE cases SET settlement_status = 'Partial Payment', updated_at = ? WHERE id = ?").run(
+          db.prepare("UPDATE cases SET settlement_status = 'PARTIALLY_PAID', updated_at = ? WHERE id = ?").run(
             now,
             Number(c.id)
           );
         } else if (idx === 5) {
-          // Paid SPECIAL + full settlement candidate ('Pending Settlement Review')
+          // Paid SPECIAL + full settlement candidate ('PENDING_SETTLEMENT_REVIEW')
           insertPay.run(
             organizationId,
             Number(c.client_id),
@@ -353,7 +353,7 @@ export function loadDemoPortfolio(
             now
           );
           db.prepare(
-            "UPDATE cases SET settlement_status = 'Pending Settlement Review', updated_at = ? WHERE id = ?"
+            "UPDATE cases SET settlement_status = 'PENDING_SETTLEMENT_REVIEW', updated_at = ? WHERE id = ?"
           ).run(now, Number(c.id));
         } else if (idx === 6) {
           // Pending review payment awaiting Management Paid/Unpaid decision
@@ -392,7 +392,7 @@ export function loadDemoPortfolio(
             now
           );
           db.prepare(
-            "UPDATE cases SET case_status = 'Rollback Assigned', settlement_status = 'Settled', is_locked = 1, updated_at = ? WHERE id = ?"
+            "UPDATE cases SET case_status = 'Rollback Assigned', settlement_status = 'FULLY_SETTLED', is_locked = 1, updated_at = ? WHERE id = ?"
           ).run(now, Number(c.id));
           db.prepare(
             `INSERT INTO case_settlements (organization_id, client_id, case_id, confirmed_by, confirmed_at, remarks)

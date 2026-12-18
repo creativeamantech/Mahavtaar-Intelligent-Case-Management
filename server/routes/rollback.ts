@@ -39,13 +39,16 @@ rollbackRouter.get('/', (req: AuthedRequest, res) => {
   const rows = db
     .prepare(
       `SELECT rc.*, c.agreement_id, c.customer_name, c.city, c.bucket, c.principal_outstanding_paise,
+              c.case_status, c.settlement_status, c.settlement_discrepancy_flag,
               cl.name AS client_name,
               orig_u.name AS original_owner_name,
               rb_u.name AS rollback_owner_name,
               (SELECT COALESCE(SUM(pt.amount_paise), 0) FROM payment_transactions pt
                WHERE pt.case_id = c.id AND pt.decision = 'PAID') AS original_paid_amount_paise,
+              (SELECT COALESCE(SUM(pt.amount_paise), 0) FROM payment_transactions pt
+               WHERE pt.case_id = c.id AND pt.decision = 'REVERSED') AS reversed_amount_paise,
               (SELECT GROUP_CONCAT(DISTINCT pt.payment_type) FROM payment_transactions pt
-               WHERE pt.case_id = c.id AND pt.decision = 'PAID') AS original_payment_types
+               WHERE pt.case_id = c.id AND pt.decision IN ('PAID', 'REVERSED')) AS original_payment_types
        FROM rollback_cases rc
        JOIN cases c ON c.id = rc.case_id
        JOIN clients cl ON cl.id = rc.client_id
@@ -79,7 +82,7 @@ rollbackRouter.get('/eligible-cases', requireRole('MANAGEMENT'), (req: AuthedReq
        JOIN clients cl ON cl.id = c.client_id
        LEFT JOIN users u ON u.id = c.current_owner_id
        WHERE c.organization_id = ? AND c.client_id IN (${ph})
-         AND c.case_status = 'Already Paid'
+         AND (c.case_status = 'Closed Settled' OR c.settlement_status = 'FULLY_SETTLED')
          AND NOT EXISTS (SELECT 1 FROM rollback_cases rc WHERE rc.case_id = c.id AND rc.rollback_status != 'CLOSED')
        ORDER BY c.updated_at DESC
        LIMIT 100`
@@ -108,8 +111,8 @@ rollbackRouter.post('/assign', requireRole('MANAGEMENT'), (req: AuthedRequest, r
         .prepare('SELECT * FROM cases WHERE id = ? AND organization_id = ?')
         .get(caseId, orgId) as Record<string, unknown> | undefined;
       if (!c) throw new Error('Case not found.');
-      if (c.case_status !== 'Already Paid' && c.settlement_status !== 'Settled') {
-        throw new Error('Only settled (Already Paid) cases can enter the Rollback exception workflow.');
+      if (c.case_status !== 'Closed Settled' && c.settlement_status !== 'FULLY_SETTLED') {
+        throw new Error('Only confirmed settled (Closed Settled) cases can enter the Rollback exception workflow.');
       }
 
       const exec = db
@@ -198,9 +201,18 @@ rollbackRouter.post('/:id/close', requireRole('MANAGEMENT'), (req: AuthedRequest
          VALUES (?, 'ROLLBACK_CLOSED', ?, ?, ?)`
       ).run(rbId, req.user!.id, remarks, now);
 
+      const caseRow = db
+        .prepare('SELECT case_status FROM cases WHERE id = ?')
+        .get(Number(rc.case_id)) as { case_status: string } | undefined;
+
       db.prepare(
         `UPDATE cases SET case_status = 'Rollback Closed', version = version + 1, updated_at = ? WHERE id = ?`
       ).run(now, Number(rc.case_id));
+
+      db.prepare(
+        `INSERT INTO case_status_history (organization_id, client_id, case_id, old_status, new_status, changed_by, reason, created_at)
+         VALUES (?, ?, ?, ?, 'Rollback Closed', ?, ?, ?)`
+      ).run(orgId, Number(rc.client_id), Number(rc.case_id), caseRow?.case_status ?? 'Rollback Assigned', req.user!.id, remarks, now);
 
       auditFromReq(req, {
         clientId: Number(rc.client_id),

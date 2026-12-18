@@ -6,23 +6,28 @@ import {
   GitBranch,
   ChevronLeft,
   ChevronRight,
+  SlidersHorizontal,
+  Bookmark,
+  Trash2,
 } from 'lucide-react';
 import { apiFetch, downloadWithAuth } from '../lib/api';
 import { formatIstDate, formatNumber, formatPaise } from '../lib/format';
-import type { AuthUser, CaseRecord } from '../types';
+import type { AuthUser, CaseFilterState, CaseRecord } from '../types';
 import { CaseDetailDrawer } from './CaseDetailDrawer';
+
+interface SavedFilterItem {
+  id: number;
+  client_id: number | null;
+  scope: string;
+  name: string;
+  filters: Record<string, string>;
+}
 
 interface CasesRegisterViewProps {
   user: AuthUser;
   selectedClientId: number | null;
-  initialFilter?: {
-    assignedState?: string;
-    bucket?: string;
-    city?: string;
-    ownerId?: string;
-    paidState?: string;
-    search?: string;
-  };
+  initialFilter?: CaseFilterState;
+  onClearInitialFilter?: () => void;
   onSendToAllocation: (caseIds: number[], clientId: number) => void;
   onSendToRelease?: (caseIds: number[]) => void;
   onSendToTransfer?: (caseIds: number[]) => void;
@@ -32,6 +37,7 @@ export const CasesRegisterView: React.FC<CasesRegisterViewProps> = ({
   user,
   selectedClientId,
   initialFilter,
+  onClearInitialFilter,
   onSendToAllocation,
   onSendToRelease,
   onSendToTransfer,
@@ -43,7 +49,17 @@ export const CasesRegisterView: React.FC<CasesRegisterViewProps> = ({
   const [city, setCity] = useState(initialFilter?.city || '');
   const [ownerId, setOwnerId] = useState(initialFilter?.ownerId || '');
   const [paidState, setPaidState] = useState(initialFilter?.paidState || '');
+  const [caseStatus, setCaseStatus] = useState('');
+  const [minPos, setMinPos] = useState('');
+  const [maxPos, setMaxPos] = useState('');
+  const [minEmi, setMinEmi] = useState('');
+  const [maxEmi, setMaxEmi] = useState('');
+  const [minAge, setMinAge] = useState('');
+  const [maxAge, setMaxAge] = useState('');
+  const [agreementIds, setAgreementIds] = useState<string[]>(initialFilter?.agreementIds || []);
   const [search, setSearch] = useState(initialFilter?.search || '');
+  const [showAdvanced, setShowAdvanced] = useState(false);
+
   const [page, setPage] = useState(1);
   const [sortBy, setSortBy] = useState('updated_at');
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
@@ -60,6 +76,12 @@ export const CasesRegisterView: React.FC<CasesRegisterViewProps> = ({
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
   const [activeCaseId, setActiveCaseId] = useState<number | null>(null);
 
+  // Saved Filter Presets
+  const [savedFilters, setSavedFilters] = useState<SavedFilterItem[]>([]);
+  const [selectedPresetId, setSelectedPresetId] = useState('');
+  const [savingPresetOpen, setSavingPresetOpen] = useState(false);
+  const [presetName, setPresetName] = useState('');
+
   useEffect(() => {
     if (initialFilter) {
       setAssignedState(initialFilter.assignedState || '');
@@ -68,18 +90,25 @@ export const CasesRegisterView: React.FC<CasesRegisterViewProps> = ({
       setOwnerId(initialFilter.ownerId || '');
       setPaidState(initialFilter.paidState || '');
       setSearch(initialFilter.search || '');
+      setAgreementIds(initialFilter.agreementIds || []);
       setPage(1);
     }
   }, [initialFilter]);
 
-  // Clear owner filter if switching to Unassigned / Ready to Assign (Section 16 rule)
   useEffect(() => {
     if (assignedState === 'UNASSIGNED' || assignedState === 'READY_TO_ASSIGN') {
       setOwnerId('');
     }
   }, [assignedState]);
 
+  const loadSavedFilters = () => {
+    apiFetch<{ filters: SavedFilterItem[] }>('/api/v1/cases/saved-filters?scope=CASES')
+      .then((res) => setSavedFilters(res.filters))
+      .catch(() => {});
+  };
+
   useEffect(() => {
+    loadSavedFilters();
     if (isMgmt) {
       const qs = selectedClientId ? `?clientId=${selectedClientId}` : '';
       apiFetch<{ executives: Array<{ id: number; name: string }> }>(`/api/v1/users/executives${qs}`)
@@ -95,7 +124,15 @@ export const CasesRegisterView: React.FC<CasesRegisterViewProps> = ({
     if (bucket) p.set('bucket', bucket);
     if (city) p.set('city', city);
     if (paidState) p.set('paidState', paidState);
+    if (caseStatus) p.set('caseStatus', caseStatus);
     if (ownerId && assignedState !== 'UNASSIGNED') p.set('ownerId', ownerId);
+    if (minPos.trim()) p.set('minPos', minPos.trim());
+    if (maxPos.trim()) p.set('maxPos', maxPos.trim());
+    if (minEmi.trim()) p.set('minEmi', minEmi.trim());
+    if (maxEmi.trim()) p.set('maxEmi', maxEmi.trim());
+    if (minAge.trim()) p.set('minAge', minAge.trim());
+    if (maxAge.trim()) p.set('maxAge', maxAge.trim());
+    if (agreementIds.length > 0) p.set('agreementIds', agreementIds.join(','));
     if (search.trim()) p.set('search', search.trim());
     p.set('page', String(page));
     p.set('pageSize', '25');
@@ -128,7 +165,25 @@ export const CasesRegisterView: React.FC<CasesRegisterViewProps> = ({
 
   useEffect(() => {
     loadCases();
-  }, [selectedClientId, assignedState, bucket, city, ownerId, paidState, page, sortBy, sortDir]);
+  }, [
+    selectedClientId,
+    assignedState,
+    bucket,
+    city,
+    ownerId,
+    paidState,
+    caseStatus,
+    minPos,
+    maxPos,
+    minEmi,
+    maxEmi,
+    minAge,
+    maxAge,
+    agreementIds,
+    page,
+    sortBy,
+    sortDir,
+  ]);
 
   const handleSearchSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -142,8 +197,88 @@ export const CasesRegisterView: React.FC<CasesRegisterViewProps> = ({
     setCity('');
     setOwnerId('');
     setPaidState('');
+    setCaseStatus('');
+    setMinPos('');
+    setMaxPos('');
+    setMinEmi('');
+    setMaxEmi('');
+    setMinAge('');
+    setMaxAge('');
+    setAgreementIds([]);
     setSearch('');
+    setSelectedPresetId('');
     setPage(1);
+    onClearInitialFilter?.();
+  };
+
+  const handleSavePreset = async () => {
+    if (!presetName.trim()) return;
+    setError(null);
+    try {
+      const res = await apiFetch<{ filter: SavedFilterItem }>('/api/v1/cases/saved-filters', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: presetName.trim(),
+          scope: 'CASES',
+          clientId: selectedClientId,
+          filters: {
+            assignedState,
+            bucket,
+            city,
+            ownerId,
+            paidState,
+            caseStatus,
+            minPos,
+            maxPos,
+            minEmi,
+            maxEmi,
+            minAge,
+            maxAge,
+            search,
+          },
+        }),
+      });
+      setPresetName('');
+      setSavingPresetOpen(false);
+      await loadSavedFilters();
+      setSelectedPresetId(String(res.filter.id));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save filter preset.');
+    }
+  };
+
+  const handleApplyPreset = (idStr: string) => {
+    setSelectedPresetId(idStr);
+    if (!idStr) return;
+    const found = savedFilters.find((f) => String(f.id) === idStr);
+    if (!found) return;
+    const flt = found.filters || {};
+    setAssignedState(flt.assignedState || '');
+    setBucket(flt.bucket || '');
+    setCity(flt.city || '');
+    setOwnerId(flt.ownerId || '');
+    setPaidState(flt.paidState || '');
+    setCaseStatus(flt.caseStatus || '');
+    setMinPos(flt.minPos || '');
+    setMaxPos(flt.maxPos || '');
+    setMinEmi(flt.minEmi || '');
+    setMaxEmi(flt.maxEmi || '');
+    setMinAge(flt.minAge || '');
+    setMaxAge(flt.maxAge || '');
+    setSearch(flt.search || '');
+    setAgreementIds([]);
+    setPage(1);
+  };
+
+  const handleDeletePreset = async () => {
+    if (!selectedPresetId) return;
+    try {
+      await apiFetch(`/api/v1/cases/saved-filters/${selectedPresetId}`, { method: 'DELETE' });
+      setSelectedPresetId('');
+      loadSavedFilters();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to delete preset.');
+    }
   };
 
   const toggleSort = (col: string) => {
@@ -171,7 +306,22 @@ export const CasesRegisterView: React.FC<CasesRegisterViewProps> = ({
   };
 
   const totalPages = Math.max(1, Math.ceil(total / 25));
-  const hasFilters = Boolean(assignedState || bucket || city || ownerId || paidState || search.trim());
+  const hasFilters = Boolean(
+    assignedState ||
+      bucket ||
+      city ||
+      ownerId ||
+      paidState ||
+      caseStatus ||
+      minPos ||
+      maxPos ||
+      minEmi ||
+      maxEmi ||
+      minAge ||
+      maxAge ||
+      agreementIds.length > 0 ||
+      search.trim()
+  );
 
   const handleSendAllocation = () => {
     const chosen = rows.filter((r) => selectedIds.includes(r.id));
@@ -200,23 +350,36 @@ export const CasesRegisterView: React.FC<CasesRegisterViewProps> = ({
                 type="text"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                placeholder="Search Agreement ID, customer, mobile, executive..."
+                placeholder="Search Agreement ID, customer, mobile, city, executive..."
                 className="w-full pl-9 pr-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
               />
             </div>
             <button
               type="submit"
-              className="px-3.5 py-2 bg-slate-900 hover:bg-slate-800 text-white text-sm font-medium rounded-lg cursor-pointer"
+              className="px-3.5 py-2 bg-slate-900 hover:bg-slate-800 text-white text-sm font-medium rounded-lg cursor-pointer whitespace-nowrap"
             >
               Search
             </button>
           </form>
 
           <div className="flex items-center gap-2 flex-wrap">
+            <button
+              type="button"
+              onClick={() => setShowAdvanced((v) => !v)}
+              className={`px-3 py-2 text-xs font-medium rounded-lg border flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
+                showAdvanced
+                  ? 'bg-blue-50 border-blue-300 text-blue-800'
+                  : 'border-slate-300 text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" />
+              <span>Advanced Filters</span>
+            </button>
+
             {hasFilters && (
               <button
                 onClick={handleReset}
-                className="px-3 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg flex items-center gap-1.5 cursor-pointer"
+                className="px-3 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
               >
                 <RotateCcw className="w-3.5 h-3.5" />
                 <span>Reset Filters</span>
@@ -224,7 +387,7 @@ export const CasesRegisterView: React.FC<CasesRegisterViewProps> = ({
             )}
             <button
               onClick={() => downloadWithAuth(`/api/v1/cases/export.csv?${buildQueryString()}`, 'mahavtaar_cases.csv')}
-              className="px-3 py-2 text-xs font-medium text-slate-700 border border-slate-300 hover:bg-slate-50 rounded-lg flex items-center gap-1.5 cursor-pointer"
+              className="px-3 py-2 text-xs font-medium text-slate-700 border border-slate-300 hover:bg-slate-50 rounded-lg flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
             >
               <Download className="w-3.5 h-3.5" />
               <span>Export CSV</span>
@@ -232,8 +395,92 @@ export const CasesRegisterView: React.FC<CasesRegisterViewProps> = ({
           </div>
         </div>
 
-        {/* Cascading Filter Hierarchy: 1. Assigned/Unassigned -> 2. Bucket -> 3. City -> 4. Executive */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 pt-2 border-t border-slate-100">
+        {agreementIds.length > 0 && (
+          <div className="px-3 py-2 bg-blue-50 border border-blue-200 rounded-md flex items-center justify-between text-xs text-blue-900">
+            <span>
+              Drilled down to{' '}
+              <strong className="font-mono tabular-nums">{agreementIds.length}</strong>{' '}
+              matching Agreement ID(s) from Reports / Intelligence.
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                setAgreementIds([]);
+                onClearInitialFilter?.();
+              }}
+              className="font-medium text-blue-700 hover:text-blue-900 cursor-pointer whitespace-nowrap"
+            >
+              Clear Agreement Filter
+            </button>
+          </div>
+        )}
+
+        {/* Saved Filters Preset Row */}
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 text-xs">
+          <div className="flex items-center gap-2 flex-wrap">
+            <Bookmark className="w-3.5 h-3.5 text-slate-500" />
+            <select
+              value={selectedPresetId}
+              onChange={(e) => handleApplyPreset(e.target.value)}
+              aria-label="Saved Filter Presets"
+              className="px-2.5 py-1.5 border border-slate-300 rounded-md bg-white text-slate-700 min-w-[190px]"
+            >
+              <option value="">Load Saved Filter Preset...</option>
+              {savedFilters.map((f) => (
+                <option key={f.id} value={f.id}>
+                  {f.name}
+                </option>
+              ))}
+            </select>
+            {selectedPresetId && (
+              <button
+                type="button"
+                onClick={handleDeletePreset}
+                title="Delete selected preset"
+                className="p-1.5 border border-red-200 text-red-700 hover:bg-red-50 rounded-md cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+
+          {!savingPresetOpen ? (
+            <button
+              type="button"
+              onClick={() => setSavingPresetOpen(true)}
+              className="text-blue-700 hover:text-blue-800 font-medium cursor-pointer whitespace-nowrap"
+            >
+              + Save Current Filter Preset
+            </button>
+          ) : (
+            <div className="flex items-center gap-1.5">
+              <input
+                type="text"
+                value={presetName}
+                onChange={(e) => setPresetName(e.target.value)}
+                placeholder="Preset name..."
+                className="px-2.5 py-1 border border-slate-300 rounded-md text-xs w-44"
+              />
+              <button
+                type="button"
+                onClick={handleSavePreset}
+                className="px-2.5 py-1 bg-blue-700 text-white rounded-md font-medium cursor-pointer"
+              >
+                Save
+              </button>
+              <button
+                type="button"
+                onClick={() => setSavingPresetOpen(false)}
+                className="px-2 py-1 text-slate-600 hover:text-slate-900 cursor-pointer"
+              >
+                Cancel
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* Cascading Filter Hierarchy */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 pt-2 border-t border-slate-100">
           {isMgmt && (
             <div>
               <label className="block text-[11px] font-medium text-slate-500 mb-1">
@@ -319,6 +566,7 @@ export const CasesRegisterView: React.FC<CasesRegisterViewProps> = ({
               </select>
             </div>
           )}
+
           <div>
             <label className="block text-[11px] font-medium text-slate-500 mb-1">
               Paid / Settlement State
@@ -331,15 +579,121 @@ export const CasesRegisterView: React.FC<CasesRegisterViewProps> = ({
               }}
               className="w-full px-2.5 py-1.5 text-sm border border-slate-300 rounded-md bg-white"
             >
-              <option value="">All Payment States</option>
-              <option value="PAID">Paid / Partial / Settled</option>
+              <option value="">All Settlement States</option>
+              <option value="FULLY_SETTLED">Fully Settled (Closed Settled)</option>
+              <option value="PARTIALLY_PAID">Partially Paid (Active)</option>
+              <option value="PENDING_SETTLEMENT_REVIEW">Pending Settlement Review</option>
               <option value="UNPAID">Unpaid Only</option>
+              <option value="DISCREPANCY">Settlement Discrepancy</option>
               <option value="PENDING_REVIEW">Pending Payment Decision</option>
-              <option value="PENDING_SETTLEMENT">Pending Settlement Review</option>
               <option value="ROLLBACK">Rollback Cases</option>
             </select>
           </div>
         </div>
+
+        {showAdvanced && (
+          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3 pt-2 border-t border-slate-100 text-xs">
+            <div>
+              <label className="block text-[11px] font-medium text-slate-500 mb-1">Case Status</label>
+              <select
+                value={caseStatus}
+                onChange={(e) => {
+                  setCaseStatus(e.target.value);
+                  setPage(1);
+                }}
+                className="w-full px-2.5 py-1.5 border border-slate-300 rounded-md bg-white"
+              >
+                <option value="">All Statuses</option>
+                <option value="Active">Active</option>
+                <option value="Unassigned">Unassigned</option>
+                <option value="Ready to Assign">Ready to Assign</option>
+                <option value="Release Requested">Release Requested</option>
+                <option value="Restricted / Under Review">Restricted / Under Review</option>
+                <option value="Closed Settled">Closed Settled</option>
+                <option value="Rollback Assigned">Rollback Assigned</option>
+                <option value="Rollback Closed">Rollback Closed</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-[11px] font-medium text-slate-500 mb-1">Min POS (INR)</label>
+              <input
+                type="number"
+                value={minPos}
+                onChange={(e) => {
+                  setMinPos(e.target.value);
+                  setPage(1);
+                }}
+                placeholder="0"
+                className="w-full px-2.5 py-1.5 border border-slate-300 rounded-md font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-medium text-slate-500 mb-1">Max POS (INR)</label>
+              <input
+                type="number"
+                value={maxPos}
+                onChange={(e) => {
+                  setMaxPos(e.target.value);
+                  setPage(1);
+                }}
+                placeholder="Any"
+                className="w-full px-2.5 py-1.5 border border-slate-300 rounded-md font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-medium text-slate-500 mb-1">Min EMI (INR)</label>
+              <input
+                type="number"
+                value={minEmi}
+                onChange={(e) => {
+                  setMinEmi(e.target.value);
+                  setPage(1);
+                }}
+                placeholder="0"
+                className="w-full px-2.5 py-1.5 border border-slate-300 rounded-md font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-medium text-slate-500 mb-1">Max EMI (INR)</label>
+              <input
+                type="number"
+                value={maxEmi}
+                onChange={(e) => {
+                  setMaxEmi(e.target.value);
+                  setPage(1);
+                }}
+                placeholder="Any"
+                className="w-full px-2.5 py-1.5 border border-slate-300 rounded-md font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-medium text-slate-500 mb-1">Min Age (d)</label>
+              <input
+                type="number"
+                value={minAge}
+                onChange={(e) => {
+                  setMinAge(e.target.value);
+                  setPage(1);
+                }}
+                placeholder="0"
+                className="w-full px-2.5 py-1.5 border border-slate-300 rounded-md font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-medium text-slate-500 mb-1">Max Age (d)</label>
+              <input
+                type="number"
+                value={maxAge}
+                onChange={(e) => {
+                  setMaxAge(e.target.value);
+                  setPage(1);
+                }}
+                placeholder="Any"
+                className="w-full px-2.5 py-1.5 border border-slate-300 rounded-md font-mono"
+              />
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Summary Bar + Bulk Action */}
@@ -449,6 +803,7 @@ export const CasesRegisterView: React.FC<CasesRegisterViewProps> = ({
                 >
                   POS
                 </th>
+                <th className="text-right font-medium px-3 py-2.5 whitespace-nowrap">Foreclosure</th>
                 <th className="text-left font-medium px-3 py-2.5 whitespace-nowrap">Owner</th>
                 <th
                   onClick={() => toggleSort('case_status')}
@@ -456,6 +811,7 @@ export const CasesRegisterView: React.FC<CasesRegisterViewProps> = ({
                 >
                   Status
                 </th>
+                <th className="text-left font-medium px-3 py-2.5 whitespace-nowrap">Latest Feedback</th>
                 <th className="text-left font-medium px-3 py-2.5 whitespace-nowrap">Assigned (IST)</th>
               </tr>
             </thead>
@@ -463,14 +819,14 @@ export const CasesRegisterView: React.FC<CasesRegisterViewProps> = ({
               {loading ? (
                 Array.from({ length: 8 }).map((_, idx) => (
                   <tr key={idx}>
-                    <td colSpan={12} className="px-4 py-3">
+                    <td colSpan={14} className="px-4 py-3">
                       <div className="h-4 bg-slate-100 rounded animate-pulse" />
                     </td>
                   </tr>
                 ))
               ) : rows.length === 0 ? (
                 <tr>
-                  <td colSpan={12} className="px-4 py-12 text-center text-sm text-slate-500">
+                  <td colSpan={14} className="px-4 py-12 text-center text-sm text-slate-500">
                     No cases match the active filters.
                   </td>
                 </tr>
@@ -515,6 +871,9 @@ export const CasesRegisterView: React.FC<CasesRegisterViewProps> = ({
                     <td className="px-3 py-2 text-right font-mono text-xs tabular-nums font-medium text-slate-900 whitespace-nowrap">
                       {formatPaise(r.principal_outstanding_paise)}
                     </td>
+                    <td className="px-3 py-2 text-right font-mono text-xs tabular-nums text-slate-700 whitespace-nowrap">
+                      {formatPaise(r.approximate_foreclosure_amount_paise)}
+                    </td>
                     <td className="px-3 py-2 text-xs text-slate-800 whitespace-nowrap">
                       {r.owner_name || <span className="text-slate-400">Unassigned</span>}
                     </td>
@@ -523,13 +882,27 @@ export const CasesRegisterView: React.FC<CasesRegisterViewProps> = ({
                         className={`font-medium ${
                           r.case_status === 'Active'
                             ? 'text-emerald-700'
-                            : r.case_status === 'Unassigned' || r.case_status === 'Ready to Assign'
-                              ? 'text-amber-700'
-                              : 'text-slate-700'
+                            : r.case_status === 'Restricted / Under Review'
+                              ? 'text-red-700'
+                              : r.case_status === 'Unassigned' || r.case_status === 'Ready to Assign'
+                                ? 'text-amber-700'
+                                : 'text-slate-700'
                         }`}
                       >
                         {r.case_status}
                       </span>
+                      <div className="text-[10px] font-mono text-slate-500">
+                        {r.settlement_status}
+                        {r.settlement_discrepancy_flag === 1 && (
+                          <span className="ml-1 text-red-700 font-semibold">· DISCREPANCY</span>
+                        )}
+                      </div>
+                    </td>
+                    <td
+                      className="px-3 py-2 text-xs text-slate-600 max-w-[200px] truncate"
+                      title={r.last_feedback || ''}
+                    >
+                      {r.last_feedback || '—'}
                     </td>
                     <td className="px-3 py-2 font-mono text-xs text-slate-500 whitespace-nowrap">
                       {formatIstDate(r.assigned_at)}
@@ -570,6 +943,7 @@ export const CasesRegisterView: React.FC<CasesRegisterViewProps> = ({
 
       <CaseDetailDrawer
         caseId={activeCaseId}
+        userRole={user.role_code}
         onClose={() => setActiveCaseId(null)}
         onUpdated={loadCases}
       />

@@ -1,11 +1,44 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import { Router } from 'express';
-import { db, nowUtcIso } from '../db.ts';
-import { getAuthorizedClientIds, requireAuth, userCanAccessClient } from '../security.ts';
+import multer from 'multer';
+import { db, getUploadsBaseDir, nowUtcIso, parseAmountToPaise, withTransaction } from '../db.ts';
+import {
+  checkRateLimit,
+  getAuthorizedClientIds,
+  requireAuth,
+  requireRole,
+  resolveSafeStoragePath,
+  sanitizeCsvCell,
+  userCanAccessClient,
+  validateUploadedFileBuffer,
+} from '../security.ts';
 import type { AuthedRequest } from '../security.ts';
 import { auditFromReq } from '../audit.ts';
 
 export const casesRouter = Router();
+export const ownershipRouter = Router();
 casesRouter.use(requireAuth);
+ownershipRouter.use(requireAuth);
+
+const docUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 10 * 1024 * 1024 },
+});
+
+const ALLOWED_DOC_EXTS = new Set([
+  '.pdf',
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.csv',
+  '.xlsx',
+  '.xls',
+  '.txt',
+  '.doc',
+  '.docx',
+]);
 
 function buildCaseWhere(req: AuthedRequest) {
   const user = req.user!;
@@ -63,21 +96,27 @@ function buildCaseWhere(req: AuthedRequest) {
     params.push(caseStatus);
   }
 
+  const settlementStatus = String(req.query.settlementStatus || '').trim().toUpperCase();
+  if (settlementStatus) {
+    where.push('c.settlement_status = ?');
+    params.push(settlementStatus);
+  }
+
   const paidState = String(req.query.paidState || '').toUpperCase();
-  if (paidState === 'PAID') {
-    where.push(
-      "(c.case_status = 'Already Paid' OR c.settlement_status IN ('Settled', 'Partial Payment', 'Pending Settlement Review') OR EXISTS (SELECT 1 FROM payment_transactions pt WHERE pt.case_id = c.id AND pt.decision = 'PAID'))"
-    );
+  if (paidState === 'PAID' || paidState === 'FULLY_SETTLED' || paidState === 'SETTLED') {
+    where.push("c.settlement_status = 'FULLY_SETTLED'");
+  } else if (paidState === 'PARTIALLY_PAID') {
+    where.push("c.settlement_status = 'PARTIALLY_PAID'");
   } else if (paidState === 'UNPAID') {
-    where.push(
-      "(c.case_status != 'Already Paid' AND c.settlement_status NOT IN ('Settled', 'Partial Payment', 'Pending Settlement Review') AND NOT EXISTS (SELECT 1 FROM payment_transactions pt WHERE pt.case_id = c.id AND pt.decision = 'PAID'))"
-    );
+    where.push("c.settlement_status = 'UNPAID'");
   } else if (paidState === 'PENDING_REVIEW') {
     where.push(
       "EXISTS (SELECT 1 FROM payment_transactions pt WHERE pt.case_id = c.id AND pt.decision = 'PENDING_REVIEW')"
     );
-  } else if (paidState === 'PENDING_SETTLEMENT') {
-    where.push("c.settlement_status = 'Pending Settlement Review'");
+  } else if (paidState === 'PENDING_SETTLEMENT' || paidState === 'PENDING_SETTLEMENT_REVIEW') {
+    where.push("c.settlement_status = 'PENDING_SETTLEMENT_REVIEW'");
+  } else if (paidState === 'DISCREPANCY') {
+    where.push('c.settlement_discrepancy_flag = 1');
   } else if (paidState === 'ROLLBACK') {
     where.push("c.case_status IN ('Rollback Assigned', 'Rollback Closed')");
   }
@@ -88,28 +127,152 @@ function buildCaseWhere(req: AuthedRequest) {
     params.push(ownerId);
   }
 
-  const minPos = req.query.minPos ? Number(req.query.minPos) * 100 : null;
-  const maxPos = req.query.maxPos ? Number(req.query.maxPos) * 100 : null;
-  if (minPos !== null && Number.isFinite(minPos)) {
+  const minPos = req.query.minPos !== undefined && req.query.minPos !== '' ? parseAmountToPaise(req.query.minPos) : null;
+  const maxPos = req.query.maxPos !== undefined && req.query.maxPos !== '' ? parseAmountToPaise(req.query.maxPos) : null;
+  if (minPos !== null) {
     where.push('c.principal_outstanding_paise >= ?');
-    params.push(Math.round(minPos));
+    params.push(minPos);
   }
-  if (maxPos !== null && Number.isFinite(maxPos)) {
+  if (maxPos !== null) {
     where.push('c.principal_outstanding_paise <= ?');
-    params.push(Math.round(maxPos));
+    params.push(maxPos);
+  }
+
+  const minEmi = req.query.minEmi !== undefined && req.query.minEmi !== '' ? parseAmountToPaise(req.query.minEmi) : null;
+  const maxEmi = req.query.maxEmi !== undefined && req.query.maxEmi !== '' ? parseAmountToPaise(req.query.maxEmi) : null;
+  if (minEmi !== null) {
+    where.push('c.emi_amount_paise >= ?');
+    params.push(minEmi);
+  }
+  if (maxEmi !== null) {
+    where.push('c.emi_amount_paise <= ?');
+    params.push(maxEmi);
+  }
+
+  const minAge = req.query.minAge !== undefined && req.query.minAge !== '' ? Number(req.query.minAge) : null;
+  const maxAge = req.query.maxAge !== undefined && req.query.maxAge !== '' ? Number(req.query.maxAge) : null;
+  if (minAge !== null && Number.isFinite(minAge)) {
+    where.push('c.case_age_days >= ?');
+    params.push(Math.round(minAge));
+  }
+  if (maxAge !== null && Number.isFinite(maxAge)) {
+    where.push('c.case_age_days <= ?');
+    params.push(Math.round(maxAge));
+  }
+
+  const agreementIdsRaw = String(req.query.agreementIds || '').trim();
+  if (agreementIdsRaw) {
+    const idsList = Array.from(
+      new Set(
+        agreementIdsRaw
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean)
+      )
+    ).slice(0, 500);
+    if (idsList.length > 0) {
+      where.push(`c.agreement_id IN (${idsList.map(() => '?').join(',')})`);
+      params.push(...idsList);
+    }
   }
 
   const search = String(req.query.search || '').trim();
   if (search) {
     const q = `%${search}%`;
     where.push(
-      '(c.agreement_id LIKE ? OR c.customer_name LIKE ? OR c.mobile_number LIKE ? OR COALESCE(u.name, \'\') LIKE ? OR cl.name LIKE ?)'
+      '(c.agreement_id LIKE ? OR c.customer_name LIKE ? OR c.mobile_number LIKE ? OR COALESCE(c.city, \'\') LIKE ? OR COALESCE(u.name, \'\') LIKE ? OR cl.name LIKE ?)'
     );
-    params.push(q, q, q, q, q);
+    params.push(q, q, q, q, q, q);
   }
 
   return { whereSql: where.join(' AND '), params, forbidden: false };
 }
+
+casesRouter.get('/saved-filters', (req: AuthedRequest, res) => {
+  const scope = String(req.query.scope || 'CASES').toUpperCase();
+  const rows = db
+    .prepare(
+      `SELECT id, client_id, scope, name, filters_json, created_at, updated_at
+       FROM saved_filters
+       WHERE organization_id = ? AND user_id = ? AND scope = ?
+       ORDER BY updated_at DESC, id DESC`
+    )
+    .all(req.user!.organization_id, req.user!.id, scope) as Array<Record<string, unknown>>;
+
+  res.json({
+    filters: rows.map((r) => ({
+      id: Number(r.id),
+      client_id: r.client_id ? Number(r.client_id) : null,
+      scope: String(r.scope),
+      name: String(r.name),
+      filters: JSON.parse(String(r.filters_json || '{}')),
+      created_at: String(r.created_at),
+      updated_at: String(r.updated_at),
+    })),
+  });
+});
+
+casesRouter.post('/saved-filters', (req: AuthedRequest, res) => {
+  const name = String(req.body?.name || '').trim();
+  const scope = String(req.body?.scope || 'CASES').toUpperCase();
+  const clientId = req.body?.clientId ? Number(req.body.clientId) : null;
+  const rawFilters = (req.body?.filters || {}) as Record<string, unknown>;
+
+  if (!name) {
+    res.status(400).json({ error: 'Filter preset name is required.' });
+    return;
+  }
+  if (!['CASES', 'ALLOCATION'].includes(scope)) {
+    res.status(400).json({ error: 'Invalid filter scope.' });
+    return;
+  }
+
+  const sanitizedFilters = { ...rawFilters };
+  delete sanitizedFilters.caseIds;
+  delete sanitizedFilters.excludeCaseIds;
+
+  const now = nowUtcIso();
+  const info = db
+    .prepare(
+      `INSERT INTO saved_filters (organization_id, user_id, client_id, scope, name, filters_json, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      req.user!.organization_id,
+      req.user!.id,
+      clientId,
+      scope,
+      name,
+      JSON.stringify(sanitizedFilters),
+      now,
+      now
+    );
+
+  res.status(201).json({
+    filter: {
+      id: Number(info.lastInsertRowid),
+      client_id: clientId,
+      scope,
+      name,
+      filters: sanitizedFilters,
+      created_at: now,
+      updated_at: now,
+    },
+  });
+});
+
+casesRouter.delete('/saved-filters/:filterId', (req: AuthedRequest, res) => {
+  const filterId = Number(req.params.filterId);
+  const existing = db
+    .prepare('SELECT id FROM saved_filters WHERE id = ? AND organization_id = ? AND user_id = ?')
+    .get(filterId, req.user!.organization_id, req.user!.id);
+  if (!existing) {
+    res.status(404).json({ error: 'Saved filter not found.' });
+    return;
+  }
+  db.prepare('DELETE FROM saved_filters WHERE id = ?').run(filterId);
+  res.json({ ok: true });
+});
 
 casesRouter.get('/summary', (req: AuthedRequest, res) => {
   const user = req.user!;
@@ -272,7 +435,7 @@ casesRouter.get('/', (req: AuthedRequest, res) => {
               c.agreement_id, c.customer_name, c.mobile_number, c.city, c.bucket,
               c.emi_amount_paise, c.principal_outstanding_paise, c.approximate_foreclosure_amount_paise,
               c.current_owner_id, u.name AS owner_name, u.email AS owner_email,
-              c.case_status, c.settlement_status, c.is_locked, c.case_age_days,
+              c.case_status, c.settlement_status, c.is_locked, c.settlement_discrepancy_flag, c.case_age_days,
               c.version, c.last_feedback, c.last_contact_at, c.created_at, c.updated_at,
               (SELECT oh.assigned_at FROM case_ownership_history oh
                WHERE oh.case_id = c.id AND oh.released_at IS NULL
@@ -344,14 +507,6 @@ casesRouter.get('/export.csv', (req: AuthedRequest, res) => {
     )
     .all(...params) as Array<Record<string, unknown>>;
 
-  const escapeCsv = (val: unknown) => {
-    const s = String(val ?? '');
-    if (s.includes(',') || s.includes('"') || s.includes('\n')) {
-      return `"${s.replace(/"/g, '""')}"`;
-    }
-    return s;
-  };
-
   const header = [
     'Client',
     'Agreement ID',
@@ -386,7 +541,7 @@ casesRouter.get('/export.csv', (req: AuthedRequest, res) => {
       r.case_age_days,
       r.last_feedback,
     ]
-      .map(escapeCsv)
+      .map(sanitizeCsvCell)
       .join(',')
   );
 
@@ -497,6 +652,50 @@ casesRouter.get('/:id', (req: AuthedRequest, res) => {
     )
     .all(caseId);
 
+  const notes =
+    user.role_code === 'MANAGEMENT'
+      ? db
+          .prepare(
+            `SELECT cn.id, cn.case_id, cn.user_id, cn.note_text, cn.is_internal, cn.created_at,
+                    u.name AS user_name, u.role_code AS user_role
+             FROM case_notes cn
+             JOIN users u ON u.id = cn.user_id
+             WHERE cn.case_id = ?
+             ORDER BY cn.created_at DESC, cn.id DESC`
+          )
+          .all(caseId)
+      : db
+          .prepare(
+            `SELECT cn.id, cn.case_id, cn.user_id, cn.note_text, cn.is_internal, cn.created_at,
+                    u.name AS user_name, u.role_code AS user_role
+             FROM case_notes cn
+             JOIN users u ON u.id = cn.user_id
+             WHERE cn.case_id = ? AND (cn.is_internal = 0 OR cn.user_id = ?)
+             ORDER BY cn.created_at DESC, cn.id DESC`
+          )
+          .all(caseId, user.id);
+
+  const documents = db
+    .prepare(
+      `SELECT cd.id, cd.case_id, cd.document_name, cd.document_type, cd.uploaded_by, cd.created_at,
+              u.name AS uploaded_by_name
+       FROM case_documents cd
+       JOIN users u ON u.id = cd.uploaded_by
+       WHERE cd.case_id = ?
+       ORDER BY cd.created_at DESC, cd.id DESC`
+    )
+    .all(caseId);
+
+  const settlementEvents = db
+    .prepare(
+      `SELECT cse.*, u.name AS actor_name
+       FROM case_settlement_events cse
+       LEFT JOIN users u ON u.id = cse.actor_id
+       WHERE cse.case_id = ?
+       ORDER BY cse.created_at DESC, cse.id DESC`
+    )
+    .all(caseId);
+
   res.json({
     caseRecord: caseRow,
     ownershipHistory,
@@ -504,6 +703,9 @@ casesRouter.get('/:id', (req: AuthedRequest, res) => {
     statusHistory,
     feedback,
     paymentHistory,
+    notes,
+    documents,
+    settlementEvents,
   });
 });
 
@@ -567,4 +769,512 @@ casesRouter.post('/:id/feedback', (req: AuthedRequest, res) => {
   });
 
   res.status(201).json({ ok: true });
+});
+
+casesRouter.post('/:id/notes', (req: AuthedRequest, res) => {
+  const caseId = Number(req.params.id);
+  const user = req.user!;
+  const caseRow = db
+    .prepare('SELECT * FROM cases WHERE id = ? AND organization_id = ?')
+    .get(caseId, user.organization_id) as Record<string, unknown> | undefined;
+
+  if (!caseRow) {
+    res.status(404).json({ error: 'Case not found.' });
+    return;
+  }
+  if (!userCanAccessClient(user, Number(caseRow.client_id))) {
+    res.status(403).json({ error: 'Forbidden: unauthorized client access.' });
+    return;
+  }
+  if (user.role_code === 'EMPLOYEE' && Number(caseRow.current_owner_id) !== user.id) {
+    res.status(403).json({ error: 'Forbidden: only the assigned executive can add notes to this case.' });
+    return;
+  }
+
+  const noteText = String(req.body?.note_text || '').trim();
+  if (!noteText) {
+    res.status(400).json({ error: 'Note text is required.' });
+    return;
+  }
+  const isInternal =
+    user.role_code === 'MANAGEMENT' ? (req.body?.is_internal === false ? 0 : 1) : 0;
+
+  const now = nowUtcIso();
+  const info = db
+    .prepare(
+      `INSERT INTO case_notes (organization_id, client_id, case_id, user_id, note_text, is_internal, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(user.organization_id, Number(caseRow.client_id), caseId, user.id, noteText, isInternal, now);
+
+  auditFromReq(req, {
+    clientId: Number(caseRow.client_id),
+    action: 'CASE_NOTE_ADDED',
+    entityType: 'case_note',
+    entityId: Number(info.lastInsertRowid),
+    after: { caseId, isInternal: Boolean(isInternal) },
+  });
+
+  res.status(201).json({ ok: true, id: Number(info.lastInsertRowid) });
+});
+
+casesRouter.post('/:id/documents', docUpload.single('file'), (req: AuthedRequest, res) => {
+  const caseId = Number(req.params.id);
+  const user = req.user!;
+  const caseRow = db
+    .prepare('SELECT * FROM cases WHERE id = ? AND organization_id = ?')
+    .get(caseId, user.organization_id) as Record<string, unknown> | undefined;
+
+  if (!caseRow) {
+    res.status(404).json({ error: 'Case not found.' });
+    return;
+  }
+  if (!userCanAccessClient(user, Number(caseRow.client_id))) {
+    res.status(403).json({ error: 'Forbidden: unauthorized client access.' });
+    return;
+  }
+  if (user.role_code === 'EMPLOYEE' && Number(caseRow.current_owner_id) !== user.id) {
+    res.status(403).json({ error: 'Forbidden: only the assigned executive can upload case documents.' });
+    return;
+  }
+  if (!checkRateLimit('doc_upload', String(user.id), 30, 60_000)) {
+    res.status(429).json({ error: 'Too many document uploads. Please wait a moment.' });
+    return;
+  }
+  if (!req.file) {
+    res.status(400).json({ error: 'Please select a document file to upload.' });
+    return;
+  }
+
+  const ext = path.extname(req.file.originalname || '').toLowerCase();
+  if (!ALLOWED_DOC_EXTS.has(ext)) {
+    res.status(400).json({
+      error: 'Unsupported document extension. Allowed: PDF, PNG, JPG, CSV, XLS, XLSX, TXT, DOC, DOCX.',
+    });
+    return;
+  }
+  const magicCheck = validateUploadedFileBuffer(req.file.buffer, req.file.originalname, 'document');
+  if (!magicCheck.valid && ext !== '.doc' && ext !== '.xls') {
+    res.status(400).json({ error: magicCheck.error || 'Invalid document file contents.' });
+    return;
+  }
+
+  const baseName = path.basename(req.file.originalname || `document${ext}`).replace(/[^\w.\- ]+/g, '_');
+  const documentName = String(req.body?.document_name || baseName).trim() || baseName;
+  const documentType = String(req.body?.document_type || 'Supporting Document').trim() || 'Supporting Document';
+
+  const relPath = path.join('cases', String(caseId), `${crypto.randomUUID()}${ext}`);
+  const uploadsRoot = getUploadsBaseDir();
+  const absTarget = resolveSafeStoragePath(uploadsRoot, relPath);
+  fs.mkdirSync(path.dirname(absTarget), { recursive: true });
+  fs.writeFileSync(absTarget, req.file.buffer);
+
+  const now = nowUtcIso();
+  const info = db
+    .prepare(
+      `INSERT INTO case_documents (
+        organization_id, client_id, case_id, document_name, document_type, storage_path, uploaded_by, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      user.organization_id,
+      Number(caseRow.client_id),
+      caseId,
+      documentName,
+      documentType,
+      relPath,
+      user.id,
+      now
+    );
+
+  const docId = Number(info.lastInsertRowid);
+  auditFromReq(req, {
+    clientId: Number(caseRow.client_id),
+    action: 'CASE_DOCUMENT_UPLOADED',
+    entityType: 'case_document',
+    entityId: docId,
+    after: { caseId, documentName, documentType },
+  });
+
+  res.status(201).json({
+    ok: true,
+    document: {
+      id: docId,
+      case_id: caseId,
+      document_name: documentName,
+      document_type: documentType,
+      uploaded_by: user.id,
+      uploaded_by_name: user.name,
+      created_at: now,
+    },
+  });
+});
+
+casesRouter.get('/:id/documents/:docId/download', (req: AuthedRequest, res) => {
+  const caseId = Number(req.params.id);
+  const docId = Number(req.params.docId);
+  const user = req.user!;
+
+  const doc = db
+    .prepare(
+      `SELECT cd.*, c.current_owner_id
+       FROM case_documents cd
+       JOIN cases c ON c.id = cd.case_id
+       WHERE cd.id = ? AND cd.case_id = ? AND cd.organization_id = ?`
+    )
+    .get(docId, caseId, user.organization_id) as Record<string, unknown> | undefined;
+
+  if (!doc) {
+    res.status(404).json({ error: 'Document not found.' });
+    return;
+  }
+  if (!userCanAccessClient(user, Number(doc.client_id))) {
+    res.status(403).json({ error: 'Forbidden: unauthorized client access.' });
+    return;
+  }
+  if (user.role_code === 'EMPLOYEE' && Number(doc.current_owner_id) !== user.id) {
+    res.status(403).json({ error: 'Forbidden: you can only download documents for cases actively assigned to you.' });
+    return;
+  }
+
+  try {
+    const absPath = resolveSafeStoragePath(getUploadsBaseDir(), String(doc.storage_path));
+    if (!fs.existsSync(absPath)) {
+      res.status(404).json({ error: 'Stored document file no longer exists on server.' });
+      return;
+    }
+    const safeDownloadName = String(doc.document_name || 'document')
+      .replace(/["\r\n\\]/g, '_')
+      .slice(0, 180);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Disposition', `attachment; filename="${safeDownloadName}"`);
+    res.sendFile(absPath);
+  } catch {
+    res.status(403).json({ error: 'Forbidden: invalid document storage reference.' });
+  }
+});
+
+casesRouter.delete('/:id/documents/:docId', requireRole('MANAGEMENT'), (req: AuthedRequest, res) => {
+  const caseId = Number(req.params.id);
+  const docId = Number(req.params.docId);
+  const user = req.user!;
+
+  const doc = db
+    .prepare('SELECT * FROM case_documents WHERE id = ? AND case_id = ? AND organization_id = ?')
+    .get(docId, caseId, user.organization_id) as Record<string, unknown> | undefined;
+
+  if (!doc) {
+    res.status(404).json({ error: 'Document not found.' });
+    return;
+  }
+  if (!userCanAccessClient(user, Number(doc.client_id))) {
+    res.status(403).json({ error: 'Forbidden: unauthorized client scope.' });
+    return;
+  }
+
+  try {
+    const absPath = resolveSafeStoragePath(getUploadsBaseDir(), String(doc.storage_path));
+    if (fs.existsSync(absPath)) {
+      fs.unlinkSync(absPath);
+    }
+  } catch {
+    // ignore unlink error if already missing or invalid path, proceed with DB cleanup
+  }
+
+  db.prepare('DELETE FROM case_documents WHERE id = ?').run(docId);
+  auditFromReq(req, {
+    clientId: Number(doc.client_id),
+    action: 'CASE_DOCUMENT_DELETED',
+    entityType: 'case_document',
+    entityId: docId,
+    before: { documentName: doc.document_name, documentType: doc.document_type },
+  });
+
+  res.json({ ok: true });
+});
+
+casesRouter.post('/:id/restriction', requireRole('MANAGEMENT'), (req: AuthedRequest, res) => {
+  const caseId = Number(req.params.id);
+  const user = req.user!;
+  const action = String(req.body?.action || '').toUpperCase();
+  const reason = String(req.body?.reason || '').trim();
+
+  if (!['RESTRICT', 'CLEAR'].includes(action)) {
+    res.status(400).json({ error: 'action must be RESTRICT or CLEAR.' });
+    return;
+  }
+  if (!reason) {
+    res.status(400).json({ error: 'Governance reason/remarks are mandatory.' });
+    return;
+  }
+
+  const caseRow = db
+    .prepare('SELECT * FROM cases WHERE id = ? AND organization_id = ?')
+    .get(caseId, user.organization_id) as Record<string, unknown> | undefined;
+
+  if (!caseRow) {
+    res.status(404).json({ error: 'Case not found.' });
+    return;
+  }
+  if (!userCanAccessClient(user, Number(caseRow.client_id))) {
+    res.status(403).json({ error: 'Forbidden: unauthorized client scope.' });
+    return;
+  }
+
+  if (
+    caseRow.settlement_status === 'FULLY_SETTLED' ||
+    caseRow.case_status === 'Closed Settled' ||
+    caseRow.case_status === 'Rollback Assigned' ||
+    caseRow.case_status === 'Rollback Closed'
+  ) {
+    res.status(409).json({
+      error: `Cannot alter restriction state for settled/rollback case (${caseRow.case_status}).`,
+    });
+    return;
+  }
+
+  const now = nowUtcIso();
+  try {
+    const result = withTransaction(() => {
+      const oldStatus = String(caseRow.case_status);
+      let nextStatus = oldStatus;
+      let nextLocked = Number(caseRow.is_locked);
+
+      if (action === 'RESTRICT') {
+        nextStatus = 'Restricted / Under Review';
+        nextLocked = 1;
+      } else {
+        // Restore appropriate non-restricted status
+        if (caseRow.current_owner_id !== null) {
+          const pendingRel = db
+            .prepare("SELECT id FROM case_release_requests WHERE case_id = ? AND status = 'PENDING'")
+            .get(caseId);
+          nextStatus = pendingRel ? 'Release Requested' : 'Active';
+        } else {
+          const prevNonRestricted = db
+            .prepare(
+              `SELECT new_status FROM case_status_history
+               WHERE case_id = ? AND new_status != 'Restricted / Under Review'
+               ORDER BY id DESC LIMIT 1`
+            )
+            .get(caseId) as { new_status: string } | undefined;
+          nextStatus = prevNonRestricted?.new_status === 'Ready to Assign' ? 'Ready to Assign' : 'Unassigned';
+        }
+        nextLocked = 0;
+      }
+
+      db.prepare(
+        `UPDATE cases SET case_status = ?, is_locked = ?, version = version + 1, updated_at = ? WHERE id = ?`
+      ).run(nextStatus, nextLocked, now, caseId);
+
+      db.prepare(
+        `INSERT INTO case_status_history (organization_id, client_id, case_id, old_status, new_status, changed_by, reason, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(
+        user.organization_id,
+        Number(caseRow.client_id),
+        caseId,
+        oldStatus,
+        nextStatus,
+        user.id,
+        `${action === 'RESTRICT' ? 'Restricted / Under Review' : 'Restriction cleared'}: ${reason}`,
+        now
+      );
+
+      auditFromReq(req, {
+        clientId: Number(caseRow.client_id),
+        action: action === 'RESTRICT' ? 'CASE_RESTRICTED' : 'CASE_RESTRICTION_CLEARED',
+        entityType: 'case',
+        entityId: caseId,
+        before: { case_status: oldStatus, is_locked: caseRow.is_locked },
+        after: { case_status: nextStatus, is_locked: nextLocked, reason },
+      });
+
+      return { nextStatus, isLocked: Boolean(nextLocked) };
+    });
+
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to update restriction.' });
+  }
+});
+
+casesRouter.patch('/:id/attributes', requireRole('MANAGEMENT'), (req: AuthedRequest, res) => {
+  const caseId = Number(req.params.id);
+  const user = req.user!;
+  const caseRow = db
+    .prepare('SELECT * FROM cases WHERE id = ? AND organization_id = ?')
+    .get(caseId, user.organization_id) as Record<string, unknown> | undefined;
+
+  if (!caseRow) {
+    res.status(404).json({ error: 'Case not found.' });
+    return;
+  }
+  if (!userCanAccessClient(user, Number(caseRow.client_id))) {
+    res.status(403).json({ error: 'Forbidden: unauthorized client scope.' });
+    return;
+  }
+
+  const body = req.body ?? {};
+  const customerName =
+    body.customer_name !== undefined ? String(body.customer_name).trim() : String(caseRow.customer_name);
+  if (!customerName) {
+    res.status(400).json({ error: 'Customer name cannot be blank.' });
+    return;
+  }
+
+  const mobileNumber =
+    body.mobile_number !== undefined
+      ? body.mobile_number
+        ? String(body.mobile_number).trim()
+        : null
+      : (caseRow.mobile_number as string | null);
+  const city =
+    body.city !== undefined ? (body.city ? String(body.city).trim() : null) : (caseRow.city as string | null);
+  const bucket =
+    body.bucket !== undefined
+      ? body.bucket
+        ? String(body.bucket).trim()
+        : null
+      : (caseRow.bucket as string | null);
+
+  let emiPaise = Number(caseRow.emi_amount_paise);
+  if (body.emi_amount !== undefined) {
+    const parsed = parseAmountToPaise(body.emi_amount);
+    if (parsed === null) {
+      res.status(400).json({ error: 'Invalid EMI amount.' });
+      return;
+    }
+    emiPaise = parsed;
+  }
+
+  let posPaise = Number(caseRow.principal_outstanding_paise);
+  if (body.principal_outstanding !== undefined) {
+    const parsed = parseAmountToPaise(body.principal_outstanding);
+    if (parsed === null) {
+      res.status(400).json({ error: 'Invalid Principal Outstanding amount.' });
+      return;
+    }
+    posPaise = parsed;
+  }
+
+  let fcPaise = Number(caseRow.approximate_foreclosure_amount_paise);
+  if (body.approximate_foreclosure_amount !== undefined) {
+    const parsed = parseAmountToPaise(body.approximate_foreclosure_amount);
+    if (parsed === null) {
+      res.status(400).json({ error: 'Invalid Foreclosure amount.' });
+      return;
+    }
+    fcPaise = parsed;
+  }
+
+  const ageDays =
+    body.case_age_days !== undefined
+      ? Math.max(0, Math.round(Number(body.case_age_days)))
+      : Number(caseRow.case_age_days);
+  if (!Number.isFinite(ageDays)) {
+    res.status(400).json({ error: 'Invalid case age in days.' });
+    return;
+  }
+
+  const reason = String(body.reason || 'Controlled attribute correction').trim();
+  const now = nowUtcIso();
+
+  const diffs: Array<[string, string | null, string | null]> = [
+    ['customer_name', String(caseRow.customer_name ?? ''), customerName],
+    ['mobile_number', caseRow.mobile_number ? String(caseRow.mobile_number) : null, mobileNumber],
+    ['city', caseRow.city ? String(caseRow.city) : null, city],
+    ['bucket', caseRow.bucket ? String(caseRow.bucket) : null, bucket],
+    ['emi_amount_paise', String(caseRow.emi_amount_paise), String(emiPaise)],
+    ['principal_outstanding_paise', String(caseRow.principal_outstanding_paise), String(posPaise)],
+    [
+      'approximate_foreclosure_amount_paise',
+      String(caseRow.approximate_foreclosure_amount_paise),
+      String(fcPaise),
+    ],
+    ['case_age_days', String(caseRow.case_age_days), String(ageDays)],
+  ].filter(([, oldVal, newVal]) => (oldVal ?? '') !== (newVal ?? '')) as Array<
+    [string, string | null, string | null]
+  >;
+
+  withTransaction(() => {
+    const insertAttrStmt = db.prepare(
+      `INSERT INTO case_attributes_history (
+        organization_id, client_id, case_id, attribute_name, old_value, new_value,
+        effective_from, changed_by, import_batch_id, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)`
+    );
+    for (const [attr, oldVal, newVal] of diffs) {
+      insertAttrStmt.run(
+        user.organization_id,
+        Number(caseRow.client_id),
+        caseId,
+        attr,
+        oldVal,
+        newVal,
+        now,
+        user.id,
+        now
+      );
+    }
+
+    db.prepare(
+      `UPDATE cases SET
+         customer_name = ?, mobile_number = ?, city = ?, bucket = ?,
+         emi_amount_paise = ?, principal_outstanding_paise = ?,
+         approximate_foreclosure_amount_paise = ?, case_age_days = ?,
+         version = version + 1, updated_at = ?
+       WHERE id = ?`
+    ).run(customerName, mobileNumber, city, bucket, emiPaise, posPaise, fcPaise, ageDays, now, caseId);
+
+    auditFromReq(req, {
+      clientId: Number(caseRow.client_id),
+      action: 'CASE_ATTRIBUTES_CORRECTED',
+      entityType: 'case',
+      entityId: caseId,
+      before: { reason, diffsCount: diffs.length },
+      after: {
+        reason,
+        changedFields: diffs.map(([attr, oldVal, newVal]) => ({ attr, oldVal, newVal })),
+      },
+    });
+  });
+
+  res.json({ ok: true, changedCount: diffs.length });
+});
+
+ownershipRouter.get('/:caseId', (req: AuthedRequest, res) => {
+  const caseId = Number(req.params.caseId);
+  const user = req.user!;
+  const caseRow = db
+    .prepare('SELECT id, client_id, agreement_id, current_owner_id FROM cases WHERE id = ? AND organization_id = ?')
+    .get(caseId, user.organization_id) as
+    | { id: number; client_id: number; agreement_id: string; current_owner_id: number | null }
+    | undefined;
+
+  if (!caseRow) {
+    res.status(404).json({ error: 'Case not found.' });
+    return;
+  }
+  if (!userCanAccessClient(user, caseRow.client_id)) {
+    res.status(403).json({ error: 'Forbidden: unauthorized client access.' });
+    return;
+  }
+  if (user.role_code === 'EMPLOYEE' && caseRow.current_owner_id !== user.id) {
+    res.status(403).json({ error: 'Forbidden: you can only view ownership history for your own active cases.' });
+    return;
+  }
+
+  const ownershipHistory = db
+    .prepare(
+      `SELECT oh.*, owner.name AS owner_name, owner.email AS owner_email, assigner.name AS assigned_by_name
+       FROM case_ownership_history oh
+       JOIN users owner ON owner.id = oh.owner_id
+       LEFT JOIN users assigner ON assigner.id = oh.assigned_by
+       WHERE oh.case_id = ?
+       ORDER BY oh.assigned_at DESC, oh.id DESC`
+    )
+    .all(caseId);
+
+  res.json({ caseId, agreementId: caseRow.agreement_id, ownershipHistory });
 });

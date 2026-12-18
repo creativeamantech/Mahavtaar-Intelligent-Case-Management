@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { ArrowLeftRight, CheckCircle2, XCircle, Send, RefreshCw } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 import { formatIstDateTime, formatPaise } from '../lib/format';
+import { ConfirmActionModal, type ConfirmActionDetail } from './ConfirmActionModal';
 import type { AuthUser, CaseRecord } from '../types';
 
 interface TransfersViewProps {
@@ -38,6 +39,19 @@ interface TransferRow {
   cases: TransferItem[];
 }
 
+interface PendingConfirm {
+  title: string;
+  summary: string;
+  details: ConfirmActionDetail[];
+  confirmLabel: string;
+  confirmTone: 'primary' | 'danger' | 'amber' | 'emerald';
+  showRemarks: boolean;
+  requireRemarks?: boolean;
+  remarksLabel?: string;
+  initialRemarks?: string;
+  onExecute: (remarks: string) => Promise<void>;
+}
+
 export const TransfersView: React.FC<TransfersViewProps> = ({
   user,
   selectedClientId,
@@ -52,6 +66,10 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
   const [chosenCaseIds, setChosenCaseIds] = useState<number[]>(preselectedCaseIds);
   const [receivingEmployeeId, setReceivingEmployeeId] = useState('');
   const [reason, setReason] = useState('');
+  const [overrideCapacity, setOverrideCapacity] = useState(false);
+
+  const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(null);
+  const [confirmError, setConfirmError] = useState<string | null>(null);
 
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -93,7 +111,7 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
     loadData();
   }, [selectedClientId]);
 
-  const handleSubmitTransferOrReassign = async (e: React.FormEvent) => {
+  const handleSubmitTransferOrReassign = (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
     setMessage(null);
@@ -102,81 +120,162 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
       return;
     }
 
-    setBusy(true);
-    try {
-      if (isMgmt) {
-        await apiFetch('/api/v1/transfers/direct-reassign', {
+    const receiver = executives.find((ex) => String(ex.id) === String(receivingEmployeeId));
+    const chosenPos = availableCases
+      .filter((c) => chosenCaseIds.includes(c.id))
+      .reduce((acc, c) => acc + c.principal_outstanding_paise, 0);
+
+    setConfirmError(null);
+    setPendingConfirm({
+      title: isMgmt ? 'Confirm Direct Management Reassignment' : 'Confirm Case Transfer Request',
+      summary: isMgmt
+        ? 'Ownership will switch immediately to the receiving executive while preserving all prior ownership history.'
+        : 'Ownership remains unchanged until the receiving executive accepts AND Management approves.',
+      details: [
+        { label: 'Cases Selected', value: `${chosenCaseIds.length}` },
+        { label: 'Combined POS', value: formatPaise(chosenPos) },
+        { label: 'Receiving Executive', value: receiver?.name || `#${receivingEmployeeId}` },
+      ],
+      confirmLabel: isMgmt ? 'Reassign Ownership' : 'Submit Transfer Request',
+      confirmTone: 'primary',
+      showRemarks: true,
+      requireRemarks: true,
+      remarksLabel: 'Reason / Audit Note',
+      initialRemarks: reason.trim() || (isMgmt ? 'Management Direct Reassignment' : ''),
+      onExecute: async (finalReason) => {
+        if (isMgmt) {
+          await apiFetch('/api/v1/transfers/direct-reassign', {
+            method: 'POST',
+            body: JSON.stringify({
+              caseIds: chosenCaseIds,
+              receivingEmployeeId: Number(receivingEmployeeId),
+              reason: finalReason,
+              overrideCapacity,
+            }),
+          });
+          setMessage(
+            `Directly reassigned ${chosenCaseIds.length} case(s) with historical ownership preserved.`
+          );
+        } else {
+          await apiFetch('/api/v1/transfers', {
+            method: 'POST',
+            body: JSON.stringify({
+              caseIds: chosenCaseIds,
+              receivingEmployeeId: Number(receivingEmployeeId),
+              reason: finalReason,
+            }),
+          });
+          setMessage(
+            `Transfer request submitted for ${chosenCaseIds.length} case(s). Awaiting recipient acceptance and Management approval.`
+          );
+        }
+        setChosenCaseIds([]);
+        setReason('');
+        setOverrideCapacity(false);
+        onClearPreselection?.();
+        await loadData();
+      },
+    });
+  };
+
+  const openRecipientRespondConfirm = (tr: TransferRow, decision: 'ACCEPT' | 'REJECT') => {
+    const totalPos = tr.cases.reduce((acc, c) => acc + Number(c.principal_outstanding_paise || 0), 0);
+    setConfirmError(null);
+    setPendingConfirm({
+      title: decision === 'ACCEPT' ? 'Accept Incoming Transfer Batch' : 'Decline Transfer Batch',
+      summary:
+        decision === 'ACCEPT'
+          ? 'Accepting queues this batch for final Management approval before ownership transfers to you.'
+          : 'Declining cancels the transfer request and leaves all cases with the requesting executive.',
+      details: [
+        { label: 'Batch Ref', value: tr.batch_ref },
+        { label: 'From Executive', value: tr.requesting_employee_name },
+        { label: 'Scope', value: `${tr.cases.length} case(s) · ${formatPaise(totalPos)}` },
+      ],
+      confirmLabel: decision === 'ACCEPT' ? 'Accept Transfer' : 'Decline Transfer',
+      confirmTone: decision === 'ACCEPT' ? 'primary' : 'danger',
+      showRemarks: false,
+      onExecute: async () => {
+        await apiFetch(`/api/v1/transfers/${tr.id}/respond`, {
           method: 'POST',
-          body: JSON.stringify({
-            caseIds: chosenCaseIds,
-            receivingEmployeeId: Number(receivingEmployeeId),
-            reason: reason.trim() || 'Management Direct Reassignment',
-          }),
-        });
-        setMessage(`Directly reassigned ${chosenCaseIds.length} case(s) with historical ownership preserved.`);
-      } else {
-        await apiFetch('/api/v1/transfers', {
-          method: 'POST',
-          body: JSON.stringify({
-            caseIds: chosenCaseIds,
-            receivingEmployeeId: Number(receivingEmployeeId),
-            reason: reason.trim(),
-          }),
+          body: JSON.stringify({ decision }),
         });
         setMessage(
-          `Transfer request submitted for ${chosenCaseIds.length} case(s). Awaiting recipient acceptance and Management approval.`
+          decision === 'ACCEPT'
+            ? 'Transfer accepted. Queued for final Management approval.'
+            : 'Transfer declined.'
         );
-      }
-      setChosenCaseIds([]);
-      setReason('');
-      onClearPreselection?.();
-      await loadData();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Transfer action failed.');
-    } finally {
-      setBusy(false);
-    }
+        await loadData();
+      },
+    });
   };
 
-  const handleRecipientRespond = async (transferId: number, decision: 'ACCEPT' | 'REJECT') => {
-    setBusy(true);
-    setError(null);
-    setMessage(null);
-    try {
-      await apiFetch(`/api/v1/transfers/${transferId}/respond`, {
-        method: 'POST',
-        body: JSON.stringify({ decision }),
-      });
-      setMessage(
-        decision === 'ACCEPT'
-          ? 'Transfer accepted. Queued for final Management approval.'
-          : 'Transfer declined.'
-      );
-      await loadData();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to respond to transfer.');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleMgmtApprove = async (transferId: number, decision: 'APPROVE' | 'REJECT') => {
-    setBusy(true);
-    setError(null);
-    setMessage(null);
-    try {
-      await apiFetch(`/api/v1/transfers/${transferId}/approve`, {
-        method: 'POST',
-        body: JSON.stringify({ decision }),
-      });
-      setMessage(
+  const openMgmtApproveConfirm = (tr: TransferRow, decision: 'APPROVE' | 'REJECT', forceOverride = false) => {
+    const totalPos = tr.cases.reduce((acc, c) => acc + Number(c.principal_outstanding_paise || 0), 0);
+    setConfirmError(null);
+    setPendingConfirm({
+      title:
         decision === 'APPROVE'
-          ? 'Transfer approved. Case ownership atomically switched.'
-          : 'Transfer rejected by Management.'
-      );
-      await loadData();
+          ? 'Approve Transfer & Switch Ownership'
+          : 'Reject Accepted Transfer Request',
+      summary:
+        decision === 'APPROVE'
+          ? forceOverride
+            ? 'Closes existing ownership intervals and atomically switches all cases to the receiving executive with Management Capacity Override.'
+            : 'Closes existing ownership intervals and atomically switches all cases in this batch to the receiving executive.'
+          : 'Rejects this transfer batch and keeps current case ownership unchanged.',
+      details: [
+        { label: 'Batch Ref', value: tr.batch_ref },
+        { label: 'Route', value: `${tr.requesting_employee_name} -> ${tr.receiving_employee_name}` },
+        { label: 'Scope', value: `${tr.cases.length} case(s) · ${formatPaise(totalPos)}` },
+      ],
+      confirmLabel: decision === 'APPROVE' ? 'Approve & Switch Ownership' : 'Reject Transfer',
+      confirmTone: decision === 'APPROVE' ? 'emerald' : 'danger',
+      showRemarks: false,
+      onExecute: async () => {
+        await apiFetch(`/api/v1/transfers/${tr.id}/approve`, {
+          method: 'POST',
+          body: JSON.stringify({ decision, overrideCapacity: forceOverride }),
+        });
+        setMessage(
+          decision === 'APPROVE'
+            ? 'Transfer approved. Case ownership atomically switched.'
+            : 'Transfer rejected by Management.'
+        );
+        await loadData();
+      },
+    });
+  };
+
+  const openCancelConfirm = (tr: TransferRow) => {
+    setConfirmError(null);
+    setPendingConfirm({
+      title: 'Cancel Transfer Request',
+      summary: 'Cancels this pending transfer request and leaves all cases with the current owner.',
+      details: [
+        { label: 'Batch Ref', value: tr.batch_ref },
+        { label: 'Cases', value: String(tr.cases.length) },
+      ],
+      confirmLabel: 'Cancel Request',
+      confirmTone: 'amber',
+      showRemarks: false,
+      onExecute: async () => {
+        await apiFetch(`/api/v1/transfers/${tr.id}/cancel`, { method: 'POST' });
+        setMessage(`Transfer request ${tr.batch_ref} cancelled.`);
+        await loadData();
+      },
+    });
+  };
+
+  const executeConfirm = async (finalRemarks: string) => {
+    if (!pendingConfirm) return;
+    setBusy(true);
+    setConfirmError(null);
+    try {
+      await pendingConfirm.onExecute(finalRemarks);
+      setPendingConfirm(null);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Transfer approval failed.');
+      setConfirmError(err instanceof Error ? err.message : 'Transfer action failed.');
     } finally {
       setBusy(false);
     }
@@ -246,7 +345,7 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
                       <span className="font-mono font-semibold text-blue-800">{c.agreement_id}</span>
                       <span className="text-slate-700 truncate">{c.customer_name}</span>
                     </div>
-                    <span className="font-mono text-slate-600 shrink-0">
+                    <span className="font-mono tabular-nums text-slate-600 shrink-0">
                       {formatPaise(c.principal_outstanding_paise)}
                     </span>
                   </label>
@@ -289,11 +388,22 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
               />
             </div>
 
+            {isMgmt && (
+              <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={overrideCapacity}
+                  onChange={(e) => setOverrideCapacity(e.target.checked)}
+                />
+                <span>Override executive capacity limit (Management authorization)</span>
+              </label>
+            )}
+
             <div className="flex justify-end">
               <button
                 type="submit"
                 disabled={busy}
-                className="px-4 py-2 bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold rounded-lg flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                className="px-4 py-2 bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold rounded-lg flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
               >
                 <Send className="w-3.5 h-3.5" />
                 <span>
@@ -351,7 +461,7 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
                     >
                       {tr.status}
                     </span>
-                    <span className="text-slate-400 font-mono font-normal ml-2">
+                    <span className="text-slate-400 font-mono font-normal tabular-nums ml-2">
                       {formatIstDateTime(tr.requested_at)}
                     </span>
                   </div>
@@ -366,13 +476,13 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
                   </div>
                   <div>
                     <div className="text-slate-500">Batch Scope</div>
-                    <div className="font-mono font-semibold text-slate-900 mt-0.5">
+                    <div className="font-mono tabular-nums font-semibold text-slate-900 mt-0.5">
                       {tr.cases.length} case(s) · {formatPaise(totalPos)}
                     </div>
                   </div>
                   <div>
                     <div className="text-slate-500">Timestamps</div>
-                    <div className="font-mono text-slate-700 mt-0.5">
+                    <div className="font-mono tabular-nums text-slate-700 mt-0.5">
                       {tr.accepted_at ? `Accepted ${formatIstDateTime(tr.accepted_at)}` : 'Awaiting Acceptance'}
                       {tr.final_ownership_at ? ` · Switched ${formatIstDateTime(tr.final_ownership_at)}` : ''}
                     </div>
@@ -395,17 +505,17 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
                 {tr.status === 'PENDING_ACCEPTANCE' && (isRecipient || isMgmt) && (
                   <div className="pt-2 border-t border-slate-100 flex items-center justify-end gap-2">
                     <button
-                      onClick={() => handleRecipientRespond(tr.id, 'ACCEPT')}
+                      onClick={() => openRecipientRespondConfirm(tr, 'ACCEPT')}
                       disabled={busy}
-                      className="px-3 py-1.5 bg-blue-700 hover:bg-blue-800 text-white text-xs font-medium rounded-md flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                      className="px-3 py-1.5 bg-blue-700 hover:bg-blue-800 text-white text-xs font-medium rounded-md flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
                     >
                       <CheckCircle2 className="w-3.5 h-3.5" />
                       <span>Accept Transfer</span>
                     </button>
                     <button
-                      onClick={() => handleRecipientRespond(tr.id, 'REJECT')}
+                      onClick={() => openRecipientRespondConfirm(tr, 'REJECT')}
                       disabled={busy}
-                      className="px-3 py-1.5 bg-red-700 hover:bg-red-800 text-white text-xs font-medium rounded-md flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                      className="px-3 py-1.5 bg-red-700 hover:bg-red-800 text-white text-xs font-medium rounded-md flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
                     >
                       <XCircle className="w-3.5 h-3.5" />
                       <span>Decline</span>
@@ -415,30 +525,73 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
 
                 {/* Management Final Approval */}
                 {isMgmt && tr.status === 'ACCEPTED' && (
-                  <div className="pt-2 border-t border-slate-100 flex items-center justify-end gap-2">
+                  <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center justify-end gap-2">
                     <button
-                      onClick={() => handleMgmtApprove(tr.id, 'APPROVE')}
+                      onClick={() => openMgmtApproveConfirm(tr, 'APPROVE', false)}
                       disabled={busy}
-                      className="px-3 py-1.5 bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-medium rounded-md flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                      className="px-3 py-1.5 bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-medium rounded-md flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
                     >
                       <CheckCircle2 className="w-3.5 h-3.5" />
                       <span>Approve &amp; Switch Ownership</span>
                     </button>
                     <button
-                      onClick={() => handleMgmtApprove(tr.id, 'REJECT')}
+                      onClick={() => openMgmtApproveConfirm(tr, 'APPROVE', true)}
                       disabled={busy}
-                      className="px-3 py-1.5 bg-red-700 hover:bg-red-800 text-white text-xs font-medium rounded-md flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                      className="px-3 py-1.5 bg-amber-700 hover:bg-amber-800 text-white text-xs font-medium rounded-md cursor-pointer whitespace-nowrap shrink-0"
+                    >
+                      Approve w/ Capacity Override
+                    </button>
+                    <button
+                      onClick={() => openMgmtApproveConfirm(tr, 'REJECT')}
+                      disabled={busy}
+                      className="px-3 py-1.5 bg-red-700 hover:bg-red-800 text-white text-xs font-medium rounded-md flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
                     >
                       <XCircle className="w-3.5 h-3.5" />
                       <span>Reject Transfer</span>
                     </button>
                   </div>
                 )}
+
+                {/* Cancel Request (Requester or Management on Pending/Accepted) */}
+                {(tr.requesting_employee_id === user.id || isMgmt) &&
+                  (tr.status === 'PENDING_ACCEPTANCE' || tr.status === 'ACCEPTED') && (
+                    <div className="pt-2 border-t border-slate-100 flex justify-end">
+                      <button
+                        onClick={() => openCancelConfirm(tr)}
+                        disabled={busy}
+                        className="px-3 py-1 text-xs font-medium text-slate-700 border border-slate-300 hover:bg-slate-50 rounded-md cursor-pointer"
+                      >
+                        Cancel Request
+                      </button>
+                    </div>
+                  )}
               </div>
             );
           })
         )}
       </div>
+
+      <ConfirmActionModal
+        open={Boolean(pendingConfirm)}
+        title={pendingConfirm?.title || ''}
+        summary={pendingConfirm?.summary || ''}
+        details={pendingConfirm?.details || []}
+        confirmLabel={pendingConfirm?.confirmLabel}
+        confirmTone={pendingConfirm?.confirmTone || 'primary'}
+        showRemarks={pendingConfirm?.showRemarks ?? false}
+        requireRemarks={pendingConfirm?.requireRemarks ?? false}
+        remarksLabel={pendingConfirm?.remarksLabel}
+        initialRemarks={pendingConfirm?.initialRemarks || ''}
+        busy={busy}
+        error={confirmError}
+        onConfirm={executeConfirm}
+        onCancel={() => {
+          if (!busy) {
+            setPendingConfirm(null);
+            setConfirmError(null);
+          }
+        }}
+      />
     </div>
   );
 };

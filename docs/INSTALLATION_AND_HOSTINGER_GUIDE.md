@@ -1,81 +1,115 @@
-# Installation & Hostinger Production Deployment Guide
+# Installation, Hostinger Business PHP + MySQL & Android Deployment Guide
 
-## 1. Runtime Options Overview
+## 1. Production & Reference Runtime Architecture
 
 Mahavtaar Intelligent Case Manager includes:
-1. **Live Full-Stack Runtime (Node.js 22 + Express + React + SQLite)**: Uses Node 22 built-in `node:sqlite` (`DatabaseSync` at `./data/mahavtaar.db`) in WAL mode with zero external database installation required.
-2. **MySQL 8 Schema & Migration Pack (`/database/mysql/`)**: Production-ready MySQL 8 DDL (`001_schema.sql`), reference seeds (`002_seed_defaults.sql`), and entity-relationship specification (`ER_DIAGRAM.md`) for dedicated MySQL 8 hosting environments.
+1. **Production PHP 8.2+ PDO/MySQL Backend (`/php-api/`)**: Native REST JSON API backed by MySQL 8 / MariaDB (`PDO::ATTR_EMULATE_PREPARES => false`, strict `DECIMAL(15,2)` / integer-paise monetary precision, UTC database session timezone), designed directly for **Hostinger Business** shared/cloud hosting.
+2. **MySQL / MariaDB Schema & Migration Pack (`/database/mysql/`)**:
+   - `001_schema.sql` — Core InnoDB tables (`DECIMAL(15,2)`, half-open `[assigned_at, released_at)` ownership constraints, normalized Section 5 `settlement_status` ENUM, 2-role `MANAGEMENT`/`EMPLOYEE` ENUM).
+   - `002_seed_defaults.sql` — Reference roles and permissions.
+   - `003_schema_hardening.sql` — Idempotent column/ENUM hardening and composite performance indexes for existing databases.
+3. **React Web Management Interface (`/src/`)**: Built with Vite + TypeScript + Tailwind CSS, sharing the exact `/api/v1/*` JSON contract with Android.
+4. **Native Android Application (`/android/`)**: Kotlin + Jetpack Compose + Material 3 + Hilt + Room offline cache + Retrofit 2 consuming the same `/api/v1/*` REST backend.
+5. **Local Evaluation / Express + SQLite Runtime (`/server/`)**: Node.js 22 built-in `node:sqlite` (`./data/mahavtaar.db`) in WAL mode on port `3000` for zero-setup verification and parallel reconciliation.
 
 ---
 
-## 2. Local / Server Quickstart (Node.js 22 + SQLite)
+## 2. Hostinger Business (PHP 8.2+ & MySQL/MariaDB) Deployment
 
-### Prerequisites
-- **Node.js v22.14+** (required for built-in `node:sqlite`)
-- **npm 10+**
-
-### Steps
-1. Install dependencies:
+### 2.1 MySQL / MariaDB Provisioning
+1. In **Hostinger hPanel -> Databases -> Management**, create a MySQL database (e.g. `u123456_mahavtaar`) and a dedicated database user.
+2. Import the SQL files in strict sequence via **phpMyAdmin** or SSH `mysql`:
    ```bash
-   npm install
+   mysql -u u123456_app -p u123456_mahavtaar < database/mysql/001_schema.sql
+   mysql -u u123456_app -p u123456_mahavtaar < database/mysql/002_seed_defaults.sql
+   mysql -u u123456_app -p u123456_mahavtaar < database/mysql/003_schema_hardening.sql
    ```
-2. Configure environment variables (copy `.env.example` or export in shell; never commit secrets):
-   - `PORT=3000`
-   - `NODE_ENV=production` (for built deployment)
-3. Build the production frontend bundle:
+
+### 2.2 PHP 8.2+ API Deployment
+1. Set PHP version to **8.2** (or **8.3**) in Hostinger hPanel -> **Advanced -> PHP Configuration**. Ensure extensions `pdo_mysql`, `mbstring`, `zip`, `simplexml`, and `json` are enabled.
+2. Upload `/php-api/` outside the public web root if possible, or upload the repository and point your API subdomain (e.g. `api.yourdomain.com`) document root to `/php-api/public/`.
+   - `/php-api/public/.htaccess` automatically routes all `/api/v1/*` requests to `index.php`, forwards the `Authorization` header for Apache CGI/FastCGI, and blocks access to dotfiles.
+3. Copy `/php-api/.env.example` to `/php-api/.env` and configure:
+   ```dotenv
+   APP_ENV=production
+   APP_DEBUG=false
+   DB_HOST=localhost
+   DB_PORT=3306
+   DB_NAME=u123456_mahavtaar
+   DB_USER=u123456_app
+   DB_PASS=<STRONG_RANDOM_PASSWORD>
+   CORS_ALLOWED_ORIGINS=https://portal.yourdomain.com
+   SESSION_TTL_HOURS=24
+   UPLOAD_STORAGE_DIR=../storage/uploads
+   ```
+4. Protect upload storage outside `public/`:
    ```bash
+   mkdir -p php-api/storage/uploads
+   chmod 750 php-api/storage/uploads
+   ```
+5. Verify API readiness:
+   ```bash
+   curl -i https://api.yourdomain.com/api/v1/health
+   ```
+   Expected JSON: `{"status":"ok","timezone":"UTC","backend":"php8.2-mysql"}`.
+
+### 2.3 React Web Frontend Build
+1. Set `VITE_API_BASE_URL` (when hosting React separately from `/php-api/public`) or proxy `/api/v1` on the same domain, then build:
+   ```bash
+   npm ci
    npm run build
    ```
-4. Start the Express + SPA server:
-   ```bash
-   npm start
-   ```
-5. Open `http://localhost:3000` in your browser.
-   - On first launch with an empty database, the **First-Time Administrator Setup Wizard** renders automatically so you can create the primary organization and `MANAGEMENT` user securely without any default admin password.
-   - Optionally use **Load Demo Portfolio** inside the Management dashboard to evaluate all workflows safely; click **Clear Demo Data** before importing live bank portfolios.
+2. Upload the contents of `/dist/` to Hostinger `public_html/` alongside an SPA `.htaccess` fallback to `index.html`.
 
 ---
 
-## 3. MySQL 8 Database Provisioning (`/database/mysql/`)
+## 3. SQLite to MySQL Data Migration & Parallel Verification
 
-If deploying onto an external MySQL 8 instance (or Hostinger Business/Cloud MySQL database):
+Use `/php-api/bin/migrate_sqlite_to_mysql.php` to migrate historical records from `./data/mahavtaar.db` into an empty MySQL schema without losing primary keys, ownership intervals, payment attributions, or audit hash chains:
 
-1. Create a UTF-8 database and dedicated non-root database user:
-   ```sql
-   CREATE DATABASE mahavtaar_icm CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
-   CREATE USER 'mahavtaar_app'@'%' IDENTIFIED BY '<STRONG_RANDOM_PASSWORD>';
-   GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX ON mahavtaar_icm.* TO 'mahavtaar_app'@'%';
-   FLUSH PRIVILEGES;
-   ```
-2. Execute the schema and default lookups in order:
+1. **Pre-flight Dry Run (Read-Only Reconciliation)**:
    ```bash
-   mysql -u mahavtaar_app -p mahavtaar_icm < database/mysql/001_schema.sql
-   mysql -u mahavtaar_app -p mahavtaar_icm < database/mysql/002_seed_defaults.sql
+   php php-api/bin/migrate_sqlite_to_mysql.php --sqlite=./data/mahavtaar.db --dry-run
    ```
-3. Verify tables (`organizations`, `clients`, `users`, `cases`, `case_ownership_history`, `payment_transactions`, `rollback_cases`, etc.) and `UTC` session timezone (`SET time_zone = '+00:00'`).
+2. **Execute Transactional Migration**:
+   ```bash
+   php php-api/bin/migrate_sqlite_to_mysql.php --sqlite=./data/mahavtaar.db
+   ```
+   - Automatically verifies total `cases.principal_outstanding` and confirmed `PAID` `DAC` totals match SQLite to the exact paisa before committing.
+   - Normalized legacy statuses (`Already Paid` -> `Closed Settled`, settlement ENUM codes) are applied cleanly.
+   - **Important Password Notice**: Existing Node `scrypt` password hashes migrated from SQLite cannot be verified natively by Hostinger PHP `password_verify()`. After migrating, reset user passwords via **Management -> Users** (or regenerate Argon2id/Bcrypt hashes).
+3. **Rollback & Recovery Procedure**:
+   - Before cutover, keep a point-in-time snapshot of `./data/mahavtaar.db` and `mysqldump` backup.
+   - Run Express (`port 3000`) and PHP (`api.yourdomain.com`) in parallel read verification comparing `/api/v1/dashboard/management` KPI totals before pointing DNS/clients to PHP.
+   - If any discrepancy appears after cutover, switch the frontend/Android `API_BASE_URL` or Apache virtualhost back to the previous runtime immediately and inspect `audit_logs` + `case_settlement_events`.
 
 ---
 
-## 4. Hostinger Deployment Checklist
+## 4. Native Android Application (`/android/`)
 
-### Option A — Hostinger VPS / Node.js Hosting (Recommended for this Codebase)
-1. Provision a Hostinger VPS (Ubuntu 24.04) or Node.js Cloud Web App with Node 22.
-2. Upload the repository (excluding `node_modules/` and `.git/`), then run:
-   ```bash
-   npm ci --omit=dev
-   npm run build
+1. Open `/android/` in **Android Studio** (JDK 17, Android Gradle Plugin 8.5+).
+2. Copy `/android/local.properties.example` to `/android/local.properties` and set your backend URL (never hardcode keys/URLs in source):
+   ```properties
+   API_BASE_URL=https://api.yourdomain.com/
    ```
-3. Run the application as a persistent daemon on port `3000` via `systemd` or `pm2`:
-   ```bash
-   PORT=3000 NODE_ENV=production pm2 start "npx tsx server.ts" --name mahavtaar-icm
-   pm2 save
+   For local Android Emulator testing against port 3000:
+   ```properties
+   API_BASE_URL=http://10.0.2.2:3000/
    ```
-4. Place **Nginx** or **LiteSpeed** in front of `127.0.0.1:3000` with HTTPS enabled (Let's Encrypt TLS 1.2/1.3), HSTS, and `client_max_body_size 20m;` for bulk Excel/CSV uploads.
-5. Ensure `./data/` is owned exclusively by the service user (`chmod 700 data`) and excluded from public web roots.
+3. Build or run via Gradle:
+   ```bash
+   ./gradlew testDebugUnitTest assembleDebug
+   ```
+   Production release builds enforce HTTPS via `res/xml/network_security_config.xml` and R8 minification.
 
-### Security & Hardening Checklist
-- **HTTPS Mandatory**: Enforce HTTPS redirect in Nginx/Apache so `Bearer` tokens and passwords never travel in plaintext.
-- **No Hardcoded Credentials**: Never commit passwords or API keys into `.env` or source files.
-- **Rate Limiting & Brute-Force Protection**: Login endpoints enforce per-IP throttling (`checkLoginRateLimit`).
-- **Session Expiry**: Bearer tokens are generated via `crypto.randomBytes(32)`, persisted in `user_sessions` with expiry checks, and cleared on logout.
-- **File Upload Guards**: `multer` runs in memory with strict `15 MB` upload limits and `.csv`/`.xls`/`.xlsx` extension validation.
+---
+
+## 5. Local Development & Testing (Node.js 22 + SQLite)
+
+1. Install dependencies: `npm install`
+2. Verify automated test suites:
+   ```bash
+   node --experimental-strip-types --test tests/verify_*.ts
+   ```
+3. Production Node server: `npm run build && npm start` (runs on port `3000`).
+4. On an empty database, open the app and complete the **First-Time Administrator Setup Wizard** to create the primary `MANAGEMENT` account.

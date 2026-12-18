@@ -16,6 +16,7 @@ import {
   Menu,
   X,
   Building2,
+  Search,
 } from 'lucide-react';
 import type { AuthUser, ClientRecord } from '../types';
 
@@ -40,6 +41,7 @@ interface LayoutShellProps {
   onSelectClient: (clientId: number | null) => void;
   activeNav: NavSection;
   onNavigate: (nav: NavSection) => void;
+  onGlobalSearch: (query: string) => void;
   onLogout: () => void;
   children: React.ReactNode;
 }
@@ -51,10 +53,12 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({
   onSelectClient,
   activeNav,
   onNavigate,
+  onGlobalSearch,
   onLogout,
   children,
 }) => {
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [globalQuery, setGlobalQuery] = useState('');
 
   const isMgmt = user.role_code === 'MANAGEMENT';
 
@@ -123,22 +127,39 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({
       <nav className="flex-1 px-3 py-3 space-y-0.5 overflow-y-auto">
         {navItems.map((item) => {
           const active = activeNav === item.id;
+          const sectionHeader = isMgmt
+            ? item.id === 'overview'
+              ? 'Portfolio'
+              : item.id === 'allocation'
+                ? 'Operations'
+                : item.id === 'payments'
+                  ? 'Finance & Audit'
+                  : item.id === 'clients-employees'
+                    ? 'Administration'
+                    : null
+            : null;
           return (
-            <button
-              key={item.id}
-              onClick={() => {
-                onNavigate(item.id);
-                setMobileOpen(false);
-              }}
-              className={`w-full flex items-center gap-3 px-3 py-2 text-sm font-medium rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
-                active
-                  ? 'bg-blue-700 text-white'
-                  : 'text-slate-300 hover:bg-slate-800 hover:text-white'
-              }`}
-            >
-              {item.icon}
-              <span>{item.label}</span>
-            </button>
+            <React.Fragment key={item.id}>
+              {sectionHeader && (
+                <div className="px-3 pt-2.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                  {sectionHeader}
+                </div>
+              )}
+              <button
+                onClick={() => {
+                  onNavigate(item.id);
+                  setMobileOpen(false);
+                }}
+                className={`w-full flex items-center gap-3 px-3 py-2 text-sm font-medium rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
+                  active
+                    ? 'bg-blue-700 text-white'
+                    : 'text-slate-300 hover:bg-slate-800 hover:text-white'
+                }`}
+              >
+                {item.icon}
+                <span>{item.label}</span>
+              </button>
+            </React.Fragment>
           );
         })}
       </nav>
@@ -204,6 +225,24 @@ export const LayoutShell: React.FC<LayoutShellProps> = ({
           </div>
 
           <div className="flex items-center gap-3 shrink-0">
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                onGlobalSearch(globalQuery.trim());
+              }}
+              className="hidden sm:flex items-center relative"
+            >
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 pointer-events-none" />
+              <input
+                type="search"
+                value={globalQuery}
+                onChange={(e) => setGlobalQuery(e.target.value)}
+                placeholder="Search agreement, customer, city..."
+                aria-label="Global case search"
+                className="pl-8 pr-3 py-1.5 text-xs bg-slate-50 border border-slate-300 rounded-lg text-slate-800 placeholder:text-slate-400 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-600 w-48 lg:w-64"
+              />
+            </form>
+
             <label htmlFor="global-client-select" className="hidden md:inline text-xs text-slate-500">
               Client Scope
             </label>

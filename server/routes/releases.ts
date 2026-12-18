@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { db, nowUtcIso, withTransaction } from '../db.ts';
+import { db, nowUtcIso, parseAmountToPaise, withTransaction } from '../db.ts';
 import {
   getAuthorizedClientIds,
   requireAuth,
@@ -266,7 +266,7 @@ releasesRouter.post('/:id/review', requireRole('MANAGEMENT'), (req: AuthedReques
 
         // Eligible check before Ready to Assign
         const isLockedOrSettled =
-          c.settlement_status === 'Settled' || Number(c.is_locked) === 1;
+          c.settlement_status === 'FULLY_SETTLED' || Number(c.is_locked) === 1;
         const nextStatus = isLockedOrSettled ? 'Restricted / Under Review' : 'Ready to Assign';
 
         db.prepare(
@@ -350,6 +350,76 @@ releasesRouter.post('/:id/review', requireRole('MANAGEMENT'), (req: AuthedReques
   }
 });
 
+// Employee resubmits release request returned for clarification
+releasesRouter.post('/:id/resubmit', (req: AuthedRequest, res) => {
+  const reqId = Number(req.params.id);
+  const user = req.user!;
+  const releaseReason = String(req.body?.releaseReason || '').trim();
+  const remarks = String(req.body?.remarks || '').trim();
+  const lastFeedback = String(req.body?.lastFeedback || '').trim();
+
+  if (!releaseReason || !remarks || !lastFeedback) {
+    res.status(400).json({ error: 'Release reason, remarks, and last feedback are mandatory for resubmission.' });
+    return;
+  }
+
+  const now = nowUtcIso();
+  try {
+    withTransaction(() => {
+      const rr = db
+        .prepare('SELECT * FROM case_release_requests WHERE id = ? AND organization_id = ?')
+        .get(reqId, user.organization_id) as Record<string, unknown> | undefined;
+
+      if (!rr) throw new Error('Release request not found.');
+      if (rr.status !== 'CLARIFICATION_REQUESTED') {
+        throw new Error(`Only CLARIFICATION_REQUESTED items can be resubmitted (current: ${rr.status}).`);
+      }
+      if (!userCanAccessClient(user, Number(rr.client_id))) {
+        throw new Error('Unauthorized client scope.');
+      }
+
+      const caseId = Number(rr.case_id);
+      const c = db.prepare('SELECT * FROM cases WHERE id = ?').get(caseId) as Record<string, unknown> | undefined;
+      if (!c) throw new Error('Associated case not found.');
+
+      if (user.role_code === 'EMPLOYEE' && (Number(rr.employee_id) !== user.id || Number(c.current_owner_id) !== user.id)) {
+        throw new Error('Forbidden: only the assigned executive can resubmit this clarification.');
+      }
+      if (c.case_status !== 'Active') {
+        throw new Error(`Case status must be Active to resubmit release (currently ${c.case_status}).`);
+      }
+
+      db.prepare(
+        `UPDATE case_release_requests
+         SET release_reason = ?, remarks = ?, last_feedback = ?, status = 'PENDING', submitted_at = ?
+         WHERE id = ?`
+      ).run(releaseReason, remarks, lastFeedback, now, reqId);
+
+      db.prepare(
+        `UPDATE cases SET case_status = 'Release Requested', last_feedback = ?, version = version + 1, updated_at = ?
+         WHERE id = ?`
+      ).run(lastFeedback, now, caseId);
+
+      db.prepare(
+        `INSERT INTO case_status_history (organization_id, client_id, case_id, old_status, new_status, changed_by, reason, created_at)
+         VALUES (?, ?, ?, 'Active', 'Release Requested', ?, ?, ?)`
+      ).run(user.organization_id, Number(c.client_id), caseId, user.id, `Clarification resubmitted: ${releaseReason}`, now);
+
+      auditFromReq(req, {
+        clientId: Number(c.client_id),
+        action: 'RELEASE_CLARIFICATION_RESUBMITTED',
+        entityType: 'case_release_request',
+        entityId: reqId,
+        after: { caseId, releaseReason, remarks },
+      });
+    });
+
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to resubmit release clarification.' });
+  }
+});
+
 // Ready-to-Assign Pool (strictly excludes settled, locked, restricted, pending release)
 releasesRouter.get('/ready-pool', requireRole('MANAGEMENT'), (req: AuthedRequest, res) => {
   const user = req.user!;
@@ -371,7 +441,7 @@ releasesRouter.get('/ready-pool', requireRole('MANAGEMENT'), (req: AuthedRequest
     'c.organization_id = ?',
     `c.client_id IN (${ph})`,
     "c.case_status = 'Ready to Assign'",
-    "c.settlement_status != 'Settled'",
+    "c.settlement_status != 'FULLY_SETTLED'",
     'c.is_locked = 0',
     'c.current_owner_id IS NULL',
     "NOT EXISTS (SELECT 1 FROM case_release_requests rr WHERE rr.case_id = c.id AND rr.status = 'PENDING')",
@@ -388,15 +458,15 @@ releasesRouter.get('/ready-pool', requireRole('MANAGEMENT'), (req: AuthedRequest
     where.push('c.bucket = ?');
     params.push(bucket);
   }
-  const minPos = req.query.minPos ? Number(req.query.minPos) * 100 : null;
-  const maxPos = req.query.maxPos ? Number(req.query.maxPos) * 100 : null;
-  if (minPos !== null && Number.isFinite(minPos)) {
+  const minPos = req.query.minPos !== undefined && req.query.minPos !== '' ? parseAmountToPaise(req.query.minPos) : null;
+  const maxPos = req.query.maxPos !== undefined && req.query.maxPos !== '' ? parseAmountToPaise(req.query.maxPos) : null;
+  if (minPos !== null) {
     where.push('c.principal_outstanding_paise >= ?');
-    params.push(Math.round(minPos));
+    params.push(minPos);
   }
-  if (maxPos !== null && Number.isFinite(maxPos)) {
+  if (maxPos !== null) {
     where.push('c.principal_outstanding_paise <= ?');
-    params.push(Math.round(maxPos));
+    params.push(maxPos);
   }
 
   const rows = db
@@ -420,6 +490,8 @@ releasesRouter.get('/ready-pool', requireRole('MANAGEMENT'), (req: AuthedRequest
 
   const releaseReasonFilter = String(req.query.releaseReason || '').trim();
   const prevExecId = req.query.previousOwnerId ? Number(req.query.previousOwnerId) : null;
+  const dateFrom = String(req.query.dateFrom || '').trim();
+  const dateTo = String(req.query.dateTo || '').trim();
 
   const enriched = rows
     .map((r): Record<string, unknown> => {
@@ -433,6 +505,9 @@ releasesRouter.get('/ready-pool', requireRole('MANAGEMENT'), (req: AuthedRequest
     .filter((r) => {
       if (releaseReasonFilter && r.release_reason !== releaseReasonFilter) return false;
       if (prevExecId && Number(r.previous_owner_id) !== prevExecId) return false;
+      const relIso = r.release_approved_at ? String(r.release_approved_at) : '';
+      if (dateFrom && (!relIso || relIso < `${dateFrom}T00:00:00.000Z`)) return false;
+      if (dateTo && (!relIso || relIso > `${dateTo}T23:59:59.999Z`)) return false;
       return true;
     });
 
@@ -441,10 +516,19 @@ releasesRouter.get('/ready-pool', requireRole('MANAGEMENT'), (req: AuthedRequest
   const reasons = Array.from(
     new Set(rows.map((r) => String(r.release_reason || '')).filter(Boolean))
   ).sort();
+  const prevExecMap = new Map<number, string>();
+  for (const r of rows) {
+    if (r.previous_owner_id && r.previous_executive_name) {
+      prevExecMap.set(Number(r.previous_owner_id), String(r.previous_executive_name));
+    }
+  }
+  const previousExecutives = Array.from(prevExecMap.entries())
+    .map(([id, name]) => ({ id, name }))
+    .sort((a, b) => a.name.localeCompare(b.name));
 
   res.json({
     rows: enriched,
     totalPosPaise: enriched.reduce((a, b) => a + Number((b as Record<string, unknown>).principal_outstanding_paise || 0), 0),
-    facets: { buckets, cities, reasons },
+    facets: { buckets, cities, reasons, previousExecutives },
   });
 });

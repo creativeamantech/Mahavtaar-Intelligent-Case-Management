@@ -1,8 +1,14 @@
 import { Router } from 'express';
 import multer from 'multer';
-import * as XLSX from 'xlsx';
 import { db, nowUtcIso, parseAmountToPaise, withTransaction } from '../db.ts';
-import { requireAuth, requireRole, userCanAccessClient } from '../security.ts';
+import {
+  checkRateLimit,
+  requireAuth,
+  requireRole,
+  safeParseSpreadsheet,
+  sanitizeCsvCell,
+  userCanAccessClient,
+} from '../security.ts';
 import type { AuthedRequest } from '../security.ts';
 import { auditFromReq } from '../audit.ts';
 
@@ -26,6 +32,7 @@ const FIELD_ALIASES: Record<string, string[]> = {
   principal_outstanding: ['pos', 'principal outstanding', 'principal_outstanding', 'outstanding', 'total pos'],
   approximate_foreclosure_amount: ['foreclosure', 'foreclosure amount', 'approximate_foreclosure_amount', 'fc amount'],
   case_age_days: ['case age', 'case_age_days', 'dpd', 'age'],
+  current_owner: ['current owner', 'current_owner', 'owner', 'executive', 'assigned to', 'executive name', 'executive email'],
 };
 
 function autoDetectMapping(headers: string[]): Record<string, string> {
@@ -68,6 +75,10 @@ importsRouter.get('/batches', (req: AuthedRequest, res) => {
 });
 
 importsRouter.post('/master/parse', upload.single('file'), (req: AuthedRequest, res) => {
+  if (!checkRateLimit('master_import', String(req.user!.id), 15, 60_000)) {
+    res.status(429).json({ error: 'Too many import upload attempts. Please wait one minute.' });
+    return;
+  }
   const clientId = Number(req.body?.clientId);
   if (!clientId || !userCanAccessClient(req.user!, clientId)) {
     res.status(400).json({ error: 'Valid authorized clientId is required.' });
@@ -83,20 +94,7 @@ importsRouter.post('/master/parse', upload.single('file'), (req: AuthedRequest, 
   }
 
   try {
-    const workbook = XLSX.read(req.file.buffer, { type: 'buffer' });
-    const firstSheetName = workbook.SheetNames[0];
-    if (!firstSheetName) {
-      res.status(400).json({ error: 'Uploaded spreadsheet contains no sheets.' });
-      return;
-    }
-    const sheet = workbook.Sheets[firstSheetName];
-    const rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, { defval: '' });
-    if (rows.length === 0) {
-      res.status(400).json({ error: 'Uploaded spreadsheet has zero data rows.' });
-      return;
-    }
-
-    const headers = Object.keys(rows[0]);
+    const { headers, rows } = safeParseSpreadsheet(req.file.buffer, req.file.originalname);
     const suggestedMapping = autoDetectMapping(headers);
     const now = nowUtcIso();
 
@@ -202,40 +200,75 @@ importsRouter.post('/master/:batchId/validate', (req: AuthedRequest, res) => {
         ? parseAmountToPaise(obj[mapping.approximate_foreclosure_amount] ?? 0)
         : 0;
 
-      const rowErrors: string[] = [];
-      if (!agreementId) rowErrors.push('Missing Agreement ID');
-      if (!customerName) rowErrors.push('Missing Customer Name');
-      if (posPaise === null) rowErrors.push(`Invalid POS amount "${String(posRaw ?? '')}"`);
+      const rowErrors: Array<{ code: string; msg: string }> = [];
+      if (!agreementId) rowErrors.push({ code: 'VALIDATION_ERROR', msg: 'Missing Agreement ID' });
+      if (!customerName) rowErrors.push({ code: 'VALIDATION_ERROR', msg: 'Missing Customer Name' });
+      if (posPaise === null) rowErrors.push({ code: 'VALIDATION_ERROR', msg: `Invalid POS amount "${String(posRaw ?? '')}"` });
       if (mapping.emi_amount && String(obj[mapping.emi_amount] ?? '').trim() !== '' && emiPaise === null) {
-        rowErrors.push(`Invalid EMI amount "${String(obj[mapping.emi_amount])}"`);
+        rowErrors.push({ code: 'VALIDATION_ERROR', msg: `Invalid EMI amount "${String(obj[mapping.emi_amount])}"` });
       }
       if (
         mapping.approximate_foreclosure_amount &&
         String(obj[mapping.approximate_foreclosure_amount] ?? '').trim() !== '' &&
         fcPaise === null
       ) {
-        rowErrors.push(`Invalid Foreclosure amount "${String(obj[mapping.approximate_foreclosure_amount])}"`);
+        rowErrors.push({
+          code: 'VALIDATION_ERROR',
+          msg: `Invalid Foreclosure amount "${String(obj[mapping.approximate_foreclosure_amount])}"`,
+        });
       }
       if (agreementId && seenAgreements.has(agreementId)) {
-        rowErrors.push(`Duplicate Agreement ID "${agreementId}" in file`);
+        rowErrors.push({ code: 'DUPLICATE_AGREEMENT', msg: `Duplicate Agreement ID "${agreementId}" in file` });
+      }
+
+      const existingCase =
+        agreementId && rowErrors.length === 0
+          ? (db
+              .prepare(
+                `SELECT c.id, c.city, c.bucket, c.principal_outstanding_paise, c.emi_amount_paise,
+                        c.current_owner_id, u.name AS current_owner_name, u.email AS current_owner_email
+                 FROM cases c
+                 LEFT JOIN users u ON u.id = c.current_owner_id
+                 WHERE c.organization_id = ? AND c.client_id = ? AND c.agreement_id = ?`
+              )
+              .get(orgId, clientId, agreementId) as Record<string, unknown> | undefined)
+          : undefined;
+
+      if (existingCase && mapping.current_owner) {
+        const importedOwnerRaw = String(obj[mapping.current_owner] ?? '').trim();
+        if (importedOwnerRaw) {
+          const normImported = importedOwnerRaw.toLowerCase();
+          const dbOwnerName = String(existingCase.current_owner_name || '').trim().toLowerCase();
+          const dbOwnerEmail = String(existingCase.current_owner_email || '').trim().toLowerCase();
+          const dbIsUnassigned = existingCase.current_owner_id === null;
+          const matchesExisting = dbIsUnassigned
+            ? normImported === 'unassigned'
+            : normImported === dbOwnerName || (dbOwnerEmail && normImported === dbOwnerEmail);
+          if (!matchesExisting) {
+            const dbOwnerLabel = dbIsUnassigned
+              ? 'Unassigned'
+              : String(existingCase.current_owner_name || `User #${existingCase.current_owner_id}`);
+            rowErrors.push({
+              code: 'OWNER_MISMATCH',
+              msg: `Owner mismatch for "${agreementId}": import has "${importedOwnerRaw}", database has "${dbOwnerLabel}" (ownership cannot be overwritten via Master Import)`,
+            });
+          }
+        }
       }
 
       if (rowErrors.length > 0) {
         errorCount += 1;
-        const msg = rowErrors.join('; ');
+        const msg = rowErrors.map((e) => e.msg).join('; ');
+        const errorCode = rowErrors.some((e) => e.code === 'OWNER_MISMATCH')
+          ? 'OWNER_MISMATCH'
+          : rowErrors[0].code;
         updateRowStmt.run(agreementId || null, 'ERROR', r.id);
-        insertErrStmt.run(batchId, r.row_number, agreementId || null, 'VALIDATION_ERROR', msg, r.raw_json);
-        errorsList.push({ rowNumber: r.row_number, agreementId, errorMessage: msg });
+        insertErrStmt.run(batchId, r.row_number, agreementId || null, errorCode, msg, r.raw_json);
+        errorsList.push({ rowNumber: r.row_number, agreementId, errorCode, errorMessage: msg });
         continue;
       }
 
       seenAgreements.add(agreementId);
-      const existingCase = db
-        .prepare(
-          'SELECT id, city, bucket, principal_outstanding_paise, emi_amount_paise FROM cases WHERE organization_id = ? AND client_id = ? AND agreement_id = ?'
-        )
-        .get(orgId, clientId, agreementId) as Record<string, unknown> | undefined;
-
       const action = existingCase ? 'UPDATE' : 'INSERT';
       if (existingCase) updateCount += 1;
       else insertCount += 1;
@@ -324,7 +357,7 @@ importsRouter.post('/master/:batchId/commit', (req: AuthedRequest, res) => {
         city, bucket, emi_amount_paise, principal_outstanding_paise,
         approximate_foreclosure_amount_paise, current_owner_id, case_status,
         settlement_status, is_locked, case_age_days, version, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'Unassigned', 'Unsettled', 0, ?, 1, ?, ?)`
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'Unassigned', 'UNPAID', 0, ?, 1, ?, ?)`
     );
 
     const insertStatusStmt = db.prepare(
@@ -458,8 +491,7 @@ importsRouter.get('/:batchId/errors.csv', (req: AuthedRequest, res) => {
 
   const lines = ['Row Number,Agreement ID,Error Code,Error Message'];
   for (const e of errors) {
-    const msg = String(e.error_message || '').replace(/"/g, '""');
-    lines.push(`${e.row_number},"${String(e.agreement_id ?? '')}",${e.error_code},"${msg}"`);
+    lines.push([e.row_number, e.agreement_id ?? '', e.error_code, e.error_message].map(sanitizeCsvCell).join(','));
   }
 
   res.setHeader('Content-Type', 'text/csv; charset=utf-8');

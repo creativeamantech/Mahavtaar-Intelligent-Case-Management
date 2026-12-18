@@ -6,3 +6,13 @@ coverage/
 *.log
 .env*
 !.env.example
+data/
+uploads/
+*.db
+*.db-wal
+*.db-shm
+php-api/vendor/
+android/.gradle/
+android/build/
+android/*/build/
+android/local.properties

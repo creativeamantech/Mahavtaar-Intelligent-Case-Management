@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { parseAmountToPaise } from '../db.ts';
 
 export type AllocationMethod =
   | 'EQUAL'
@@ -50,6 +51,7 @@ export interface AllocationConfig {
   allowReassign?: boolean;
   overrideCapacity?: boolean;
   startExecutiveId?: number;
+  remainderRule?: 'LARGEST_REMAINDER' | 'ROUND_ROBIN' | 'FIRST_EXEC' | 'HIGHEST_WEIGHT';
   ratios?: Record<number, number>;
   weights?: Record<number, number>;
   customCounts?: Record<number, number>;
@@ -67,12 +69,19 @@ export interface AllocationConfig {
   seed?: string;
   respectCapacityInShuffle?: boolean;
   cityRules?: Record<string, number[]>;
+  cityMode?: 'EQUAL' | 'WEIGHTED';
+  cityWeights?: Record<string, Record<number, number>>;
   allowCityFallback?: boolean;
+  bucketRules?: Record<string, number[]>;
+  bucketMode?: 'EQUAL' | 'WEIGHTED';
+  bucketWeights?: Record<string, Record<number, number>>;
+  allowBucketFallback?: boolean;
   hybridStages?: {
     groupByBucket?: boolean;
     respectCityEligibility?: boolean;
     innerMethod?: 'POS_BALANCED' | 'EQUAL' | 'WEIGHTED' | 'ROUND_ROBIN';
     respectCapacity?: boolean;
+    remainderFallback?: 'ROUND_ROBIN' | 'NONE';
   };
 }
 
@@ -157,13 +166,44 @@ function getMetricValue(c: CandidateCase, metric: AllocationConfig['lmuMetric'])
   }
 }
 
-function computeHamiltonQuotas(total: number, shares: number[]): number[] {
+function computeQuotasWithRemainder(
+  total: number,
+  shares: number[],
+  executives: CandidateExecutive[],
+  rule: AllocationConfig['remainderRule'] = 'LARGEST_REMAINDER'
+): number[] {
   const sum = shares.reduce((a, b) => a + b, 0);
   if (sum <= 0 || total <= 0) return shares.map(() => 0);
 
   const exact = shares.map((s) => (s / sum) * total);
   const floors = exact.map((e) => Math.floor(e));
   let remainder = total - floors.reduce((a, b) => a + b, 0);
+
+  if (remainder <= 0) return floors;
+
+  if (rule === 'FIRST_EXEC') {
+    floors[0] += remainder;
+    return floors;
+  }
+
+  if (rule === 'ROUND_ROBIN') {
+    for (let i = 0; i < executives.length && remainder > 0; i++) {
+      floors[i % executives.length] += 1;
+      remainder -= 1;
+    }
+    return floors;
+  }
+
+  if (rule === 'HIGHEST_WEIGHT') {
+    const order = executives
+      .map((ex, idx) => ({ idx, weight: ex.default_weight || 1, share: shares[idx] }))
+      .sort((a, b) => b.weight - a.weight || b.share - a.share || a.idx - b.idx);
+    for (let i = 0; i < order.length && remainder > 0; i++) {
+      floors[order[i].idx] += 1;
+      remainder -= 1;
+    }
+    return floors;
+  }
 
   const order = exact
     .map((e, idx) => ({ idx, frac: e - floors[idx] }))
@@ -194,11 +234,11 @@ export function runSmartAllocationEngine(
   const excludedCases: ExcludedCase[] = [];
 
   for (const c of allSelectedCases) {
-    if (c.case_status === 'Already Paid' || c.settlement_status === 'Settled') {
+    if (c.case_status === 'Closed Settled' || c.settlement_status === 'FULLY_SETTLED') {
       excludedCases.push({
         caseId: c.id,
         agreementId: c.agreement_id,
-        reason: 'Case is already settled (Already Paid)',
+        reason: 'Case is already closed & settled (FULLY_SETTLED)',
         posPaise: c.principal_outstanding_paise,
       });
       continue;
@@ -289,13 +329,72 @@ export function runSmartAllocationEngine(
     });
   };
 
-  const distributeEqual = (casesList: CandidateCase[], pool: CandidateExecutive[], tier: PlannedAssignment['metricTier'] = null) => {
+  const distributeEqual = (
+    casesList: CandidateCase[],
+    pool: CandidateExecutive[],
+    tier: PlannedAssignment['metricTier'] = null,
+    enforceCap = !overrideCapacity
+  ) => {
     if (pool.length === 0 || casesList.length === 0) return;
     let idx = 0;
     for (const c of casesList) {
-      const target = pool[idx % pool.length];
-      assignCase(c, target.id, tier);
-      idx += 1;
+      let chosen: CandidateExecutive | null = null;
+      for (let attempt = 0; attempt < pool.length; attempt++) {
+        const cand = pool[(idx + attempt) % pool.length];
+        if (canTakeMore(cand.id, c.principal_outstanding_paise, enforceCap)) {
+          chosen = cand;
+          idx = (idx + attempt + 1) % pool.length;
+          break;
+        }
+      }
+      if (!chosen) {
+        excludedCases.push({
+          caseId: c.id,
+          agreementId: c.agreement_id,
+          reason: 'All selected executives reached capacity limit',
+          posPaise: c.principal_outstanding_paise,
+        });
+      } else {
+        assignCase(c, chosen.id, tier);
+      }
+    }
+  };
+
+  const distributeByQuotas = (
+    casesList: CandidateCase[],
+    pool: CandidateExecutive[],
+    quotas: number[],
+    tier: PlannedAssignment['metricTier'] = null,
+    enforceCap = !overrideCapacity
+  ) => {
+    let cursor = 0;
+    const overflow: CandidateCase[] = [];
+    pool.forEach((ex, i) => {
+      for (let k = 0; k < quotas[i] && cursor < casesList.length; k++) {
+        const c = casesList[cursor];
+        if (canTakeMore(ex.id, c.principal_outstanding_paise, enforceCap)) {
+          assignCase(c, ex.id, tier);
+        } else {
+          overflow.push(c);
+        }
+        cursor += 1;
+      }
+    });
+    if (overflow.length > 0) {
+      warnings.push(`${overflow.length} case(s) exceeded primary executive capacity quota and were re-evaluated across remaining pool capacity.`);
+      for (const c of overflow) {
+        const fallback = pool.find((f) => canTakeMore(f.id, c.principal_outstanding_paise, enforceCap));
+        if (fallback) {
+          assignCase(c, fallback.id, tier);
+        } else {
+          excludedCases.push({
+            caseId: c.id,
+            agreementId: c.agreement_id,
+            reason: 'All selected executives reached capacity limit',
+            posPaise: c.principal_outstanding_paise,
+          });
+        }
+      }
     }
   };
 
@@ -338,7 +437,18 @@ export function runSmartAllocationEngine(
 
   switch (method) {
     case 'EQUAL': {
-      distributeEqual(eligibleCases, executives);
+      const rule = config.remainderRule || 'ROUND_ROBIN';
+      if (rule === 'ROUND_ROBIN') {
+        distributeEqual(eligibleCases, executives);
+      } else {
+        const quotas = computeQuotasWithRemainder(
+          eligibleCases.length,
+          executives.map(() => 1),
+          executives,
+          rule
+        );
+        distributeByQuotas(eligibleCases, executives, quotas);
+      }
       break;
     }
 
@@ -359,15 +469,13 @@ export function runSmartAllocationEngine(
       if (Math.abs(sum - 100) > 0.05) {
         throw new Error(`ABC ratios must total 100% (currently ${sum.toFixed(2)}%).`);
       }
-      const quotas = computeHamiltonQuotas(eligibleCases.length, shares);
-      let cursor = 0;
-      executives.forEach((ex, i) => {
-        const count = quotas[i];
-        for (let k = 0; k < count && cursor < eligibleCases.length; k++) {
-          assignCase(eligibleCases[cursor], ex.id);
-          cursor += 1;
-        }
-      });
+      const quotas = computeQuotasWithRemainder(
+        eligibleCases.length,
+        shares,
+        executives,
+        config.remainderRule || 'LARGEST_REMAINDER'
+      );
+      distributeByQuotas(eligibleCases, executives, quotas);
       break;
     }
 
@@ -383,8 +491,17 @@ export function runSmartAllocationEngine(
       const upperCases: CandidateCase[] = [];
 
       if (mode === 'VALUE_RANGE') {
-        const lowerMax = Number(config.lmuLowerMax ?? 50000) * (metric === 'CASE_AGE' ? 1 : 100);
-        const middleMax = Number(config.lmuMiddleMax ?? 150000) * (metric === 'CASE_AGE' ? 1 : 100);
+        const lowerMax =
+          metric === 'CASE_AGE'
+            ? Math.round(Number(config.lmuLowerMax ?? 50000))
+            : parseAmountToPaise(config.lmuLowerMax ?? 50000);
+        const middleMax =
+          metric === 'CASE_AGE'
+            ? Math.round(Number(config.lmuMiddleMax ?? 150000))
+            : parseAmountToPaise(config.lmuMiddleMax ?? 150000);
+        if (lowerMax === null || middleMax === null || !Number.isFinite(lowerMax) || !Number.isFinite(middleMax)) {
+          throw new Error('Tier threshold must be a valid non-negative value with up to 2 decimal places.');
+        }
         if (middleMax < lowerMax) {
           throw new Error('Middle tier upper threshold must be greater than or equal to Lower tier threshold.');
         }
@@ -434,20 +551,19 @@ export function runSmartAllocationEngine(
     }
 
     case 'POS_BALANCED': {
-      distributePosBalanced(eligibleCases, executives, false);
+      distributePosBalanced(eligibleCases, executives, !overrideCapacity);
       break;
     }
 
     case 'WEIGHTED': {
       const weights = executives.map((e) => Math.max(0.01, Number(config.weights?.[e.id] ?? e.default_weight ?? 1)));
-      const quotas = computeHamiltonQuotas(eligibleCases.length, weights);
-      let cursor = 0;
-      executives.forEach((ex, i) => {
-        for (let k = 0; k < quotas[i] && cursor < eligibleCases.length; k++) {
-          assignCase(eligibleCases[cursor], ex.id);
-          cursor += 1;
-        }
-      });
+      const quotas = computeQuotasWithRemainder(
+        eligibleCases.length,
+        weights,
+        executives,
+        config.remainderRule || 'LARGEST_REMAINDER'
+      );
+      distributeByQuotas(eligibleCases, executives, quotas);
       break;
     }
 
@@ -459,7 +575,7 @@ export function runSmartAllocationEngine(
         const j = Math.floor(rng() * (i + 1));
         [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
       }
-      const enforceCap = Boolean(config.respectCapacityInShuffle);
+      const enforceCap = !overrideCapacity || Boolean(config.respectCapacityInShuffle);
       let idx = 0;
       for (const c of shuffled) {
         let chosen: CandidateExecutive | null = null;
@@ -494,14 +610,40 @@ export function runSmartAllocationEngine(
         groups.set(b, arr);
       }
       for (const [bucket, groupCases] of groups.entries()) {
-        const bucketPool = executives.filter(
-          (ex) => ex.eligible_buckets.length === 0 || ex.eligible_buckets.includes(bucket)
-        );
-        const pool = bucketPool.length > 0 ? bucketPool : executives;
-        if (bucketPool.length === 0) {
+        const explicitRuleIds = config.bucketRules?.[bucket];
+        let bucketPool =
+          explicitRuleIds && explicitRuleIds.length > 0
+            ? executives.filter((e) => explicitRuleIds.includes(e.id))
+            : executives.filter((ex) => ex.eligible_buckets.length === 0 || ex.eligible_buckets.includes(bucket));
+
+        if (bucketPool.length === 0 && config.allowBucketFallback !== false) {
+          bucketPool = executives;
           warnings.push(`No executive had explicit eligibility for bucket "${bucket}"; distributed across all selected executives.`);
         }
-        distributeEqual(groupCases, pool);
+
+        if (bucketPool.length === 0) {
+          for (const c of groupCases) {
+            excludedCases.push({
+              caseId: c.id,
+              agreementId: c.agreement_id,
+              reason: `No eligible executive configured for bucket "${bucket}"`,
+              posPaise: c.principal_outstanding_paise,
+            });
+          }
+        } else if (config.bucketMode === 'WEIGHTED') {
+          const weights = bucketPool.map((ex) =>
+            Math.max(0.01, Number(config.bucketWeights?.[bucket]?.[ex.id] ?? config.weights?.[ex.id] ?? ex.default_weight ?? 1))
+          );
+          const quotas = computeQuotasWithRemainder(
+            groupCases.length,
+            weights,
+            bucketPool,
+            config.remainderRule || 'LARGEST_REMAINDER'
+          );
+          distributeByQuotas(groupCases, bucketPool, quotas);
+        } else {
+          distributeEqual(groupCases, bucketPool);
+        }
       }
       break;
     }
@@ -535,6 +677,17 @@ export function runSmartAllocationEngine(
               posPaise: c.principal_outstanding_paise,
             });
           }
+        } else if (config.cityMode === 'WEIGHTED') {
+          const weights = cityPool.map((ex) =>
+            Math.max(0.01, Number(config.cityWeights?.[city]?.[ex.id] ?? config.weights?.[ex.id] ?? ex.default_weight ?? 1))
+          );
+          const quotas = computeQuotasWithRemainder(
+            cityCases.length,
+            weights,
+            cityPool,
+            config.remainderRule || 'LARGEST_REMAINDER'
+          );
+          distributeByQuotas(cityCases, cityPool, quotas);
         } else {
           distributeEqual(cityCases, cityPool);
         }
@@ -543,7 +696,7 @@ export function runSmartAllocationEngine(
     }
 
     case 'CAPACITY_BASED': {
-      distributePosBalanced(eligibleCases, executives, true);
+      distributePosBalanced(eligibleCases, executives, !overrideCapacity);
       break;
     }
 
@@ -555,14 +708,13 @@ export function runSmartAllocationEngine(
         if (Math.abs(sum - 100) > 0.05) {
           throw new Error(`Custom percentages must total 100% (currently ${sum.toFixed(2)}%).`);
         }
-        const quotas = computeHamiltonQuotas(eligibleCases.length, shares);
-        let cursor = 0;
-        executives.forEach((ex, i) => {
-          for (let k = 0; k < quotas[i] && cursor < eligibleCases.length; k++) {
-            assignCase(eligibleCases[cursor], ex.id);
-            cursor += 1;
-          }
-        });
+        const quotas = computeQuotasWithRemainder(
+          eligibleCases.length,
+          shares,
+          executives,
+          config.remainderRule || 'LARGEST_REMAINDER'
+        );
+        distributeByQuotas(eligibleCases, executives, quotas);
       } else {
         const counts = executives.map((e) => Math.max(0, Math.round(Number(config.customCounts?.[e.id] ?? 0))));
         const totalRequested = counts.reduce((a, b) => a + b, 0);
@@ -571,13 +723,7 @@ export function runSmartAllocationEngine(
             `Custom case count total (${totalRequested}) must equal eligible selected cases (${eligibleCases.length}).`
           );
         }
-        let cursor = 0;
-        executives.forEach((ex, i) => {
-          for (let k = 0; k < counts[i] && cursor < eligibleCases.length; k++) {
-            assignCase(eligibleCases[cursor], ex.id);
-            cursor += 1;
-          }
-        });
+        distributeByQuotas(eligibleCases, executives, counts);
       }
       break;
     }
@@ -586,7 +732,8 @@ export function runSmartAllocationEngine(
       const stages = config.hybridStages || {};
       const groupByBucket = stages.groupByBucket !== false;
       const respectCity = stages.respectCityEligibility !== false;
-      const respectCap = stages.respectCapacity !== false;
+      const respectCap = !overrideCapacity && stages.respectCapacity !== false;
+      const allowFallback = stages.remainderFallback !== 'NONE';
       const inner = stages.innerMethod || 'POS_BALANCED';
 
       const buckets = new Map<string, CandidateCase[]>();
@@ -613,21 +760,40 @@ export function runSmartAllocationEngine(
             const matched = executives.filter(
               (e) => e.eligible_cities.length === 0 || e.eligible_cities.includes(city)
             );
-            pool = matched.length > 0 ? matched : executives;
+            if (matched.length > 0) {
+              pool = matched;
+            } else if (!allowFallback) {
+              for (const c of list) {
+                excludedCases.push({
+                  caseId: c.id,
+                  agreementId: c.agreement_id,
+                  reason: `No city-eligible executive for "${city}" (fallback disabled)`,
+                  posPaise: c.principal_outstanding_paise,
+                });
+              }
+              continue;
+            } else {
+              pool = executives;
+            }
           }
 
           if (inner === 'POS_BALANCED') {
             distributePosBalanced(list, pool, respectCap);
           } else if (inner === 'WEIGHTED') {
             const weights = pool.map((e) => Math.max(0.01, e.default_weight));
-            const quotas = computeHamiltonQuotas(list.length, weights);
+            const quotas = computeQuotasWithRemainder(
+              list.length,
+              weights,
+              pool,
+              config.remainderRule || 'LARGEST_REMAINDER'
+            );
             let cursor = 0;
             pool.forEach((ex, i) => {
               for (let k = 0; k < quotas[i] && cursor < list.length; k++) {
                 const c = list[cursor];
                 if (canTakeMore(ex.id, c.principal_outstanding_paise, respectCap)) {
                   assignCase(c, ex.id);
-                } else {
+                } else if (allowFallback) {
                   const fallback = pool.find((f) => canTakeMore(f.id, c.principal_outstanding_paise, respectCap));
                   if (fallback) assignCase(c, fallback.id);
                   else {
@@ -638,6 +804,13 @@ export function runSmartAllocationEngine(
                       posPaise: c.principal_outstanding_paise,
                     });
                   }
+                } else {
+                  excludedCases.push({
+                    caseId: c.id,
+                    agreementId: c.agreement_id,
+                    reason: 'Hybrid executive capacity reached (fallback disabled)',
+                    posPaise: c.principal_outstanding_paise,
+                  });
                 }
                 cursor += 1;
               }

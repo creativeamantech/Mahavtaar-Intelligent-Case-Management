@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
-import { Plus, UserPlus, CheckCircle2, AlertCircle } from 'lucide-react';
+import { Plus, UserPlus, CheckCircle2, AlertCircle, Pencil, X } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 import { formatNumber, formatPaise } from '../lib/format';
+import { ConfirmActionModal } from './ConfirmActionModal';
 import type { ClientRecord, UserRecord } from '../types';
 
 interface ClientsAndTeamViewProps {
@@ -12,6 +13,7 @@ export const ClientsAndTeamView: React.FC<ClientsAndTeamViewProps> = ({ onRefres
   const [clients, setClients] = useState<ClientRecord[]>([]);
   const [users, setUsers] = useState<UserRecord[]>([]);
   const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -19,6 +21,12 @@ export const ClientsAndTeamView: React.FC<ClientsAndTeamViewProps> = ({ onRefres
   const [cName, setCName] = useState('');
   const [cCode, setCCode] = useState('');
   const [cEmail, setCEmail] = useState('');
+
+  // Edit Client Modal
+  const [editingClient, setEditingClient] = useState<ClientRecord | null>(null);
+  const [editClientName, setEditClientName] = useState('');
+  const [editClientEmail, setEditClientEmail] = useState('');
+  const [editClientActive, setEditClientActive] = useState(true);
 
   // Add Employee Form
   const [uName, setUName] = useState('');
@@ -32,6 +40,24 @@ export const ClientsAndTeamView: React.FC<ClientsAndTeamViewProps> = ({ onRefres
   const [uCities, setUCities] = useState('');
   const [uBuckets, setUBuckets] = useState('');
   const [uClientIds, setUClientIds] = useState<number[]>([]);
+
+  // Edit User Modal
+  const [editingUser, setEditingUser] = useState<UserRecord | null>(null);
+  const [euName, setEuName] = useState('');
+  const [euRole, setEuRole] = useState<'EMPLOYEE' | 'MANAGEMENT'>('EMPLOYEE');
+  const [euCity, setEuCity] = useState('');
+  const [euMobile, setEuMobile] = useState('');
+  const [euMaxCases, setEuMaxCases] = useState('250');
+  const [euMaxPosInr, setEuMaxPosInr] = useState('25000000');
+  const [euWeight, setEuWeight] = useState('1.0');
+  const [euCities, setEuCities] = useState('');
+  const [euBuckets, setEuBuckets] = useState('');
+  const [euClientIds, setEuClientIds] = useState<number[]>([]);
+  const [euPassword, setEuPassword] = useState('');
+
+  // Confirm Activate/Deactivate Modal
+  const [toggleTarget, setToggleTarget] = useState<UserRecord | null>(null);
+  const [toggleError, setToggleError] = useState<string | null>(null);
 
   const loadAll = async () => {
     setLoading(true);
@@ -76,6 +102,40 @@ export const ClientsAndTeamView: React.FC<ClientsAndTeamViewProps> = ({ onRefres
     }
   };
 
+  const openEditClient = (c: ClientRecord) => {
+    setEditingClient(c);
+    setEditClientName(c.name);
+    setEditClientEmail(c.contact_email || '');
+    setEditClientActive(Boolean(c.is_active));
+    setError(null);
+    setNotice(null);
+  };
+
+  const handleSaveClient = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingClient) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await apiFetch(`/api/v1/clients/${editingClient.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          name: editClientName.trim(),
+          contact_email: editClientEmail.trim() || null,
+          is_active: editClientActive,
+        }),
+      });
+      setEditingClient(null);
+      setNotice(`Client "${editClientName.trim()}" updated.`);
+      await loadAll();
+      await onRefreshClients();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update client.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleCreateUser = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
@@ -117,16 +177,83 @@ export const ClientsAndTeamView: React.FC<ClientsAndTeamViewProps> = ({ onRefres
     }
   };
 
-  const toggleUserActive = async (u: UserRecord) => {
+  const openEditUser = (u: UserRecord) => {
+    setEditingUser(u);
+    setEuName(u.name);
+    setEuRole(u.role_code);
+    setEuCity(u.city || '');
+    setEuMobile(u.mobile_number || '');
+    setEuMaxCases(String(u.max_active_cases ?? 250));
+    setEuMaxPosInr(String(Math.round((u.max_active_pos_paise ?? 2500000000) / 100)));
+    setEuWeight(String(u.default_weight ?? 1.0));
+    setEuCities((u.eligible_cities || []).join(', '));
+    setEuBuckets((u.eligible_buckets || []).join(', '));
+    setEuClientIds(u.client_ids || []);
+    setEuPassword('');
+    setError(null);
+    setNotice(null);
+  };
+
+  const handleSaveUser = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingUser) return;
+    setBusy(true);
     setError(null);
     try {
-      await apiFetch(`/api/v1/users/${u.id}`, {
+      const payload: Record<string, unknown> = {
+        name: euName.trim(),
+        role_code: euRole,
+        city: euCity.trim() || null,
+        mobile_number: euMobile.trim() || null,
+        max_active_cases: Number(euMaxCases || 250),
+        max_active_pos: euMaxPosInr || '25000000',
+        default_weight: Number(euWeight || 1.0),
+        eligible_cities: euCities
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean),
+        eligible_buckets: euBuckets
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean),
+        client_ids: euClientIds,
+      };
+      if (euPassword.trim()) {
+        payload.password = euPassword.trim();
+      }
+
+      await apiFetch(`/api/v1/users/${editingUser.id}`, {
         method: 'PATCH',
-        body: JSON.stringify({ is_active: !u.is_active }),
+        body: JSON.stringify(payload),
       });
+      setEditingUser(null);
+      setNotice(`Account settings updated for ${euName.trim()}.`);
       await loadAll();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to update user status.');
+      setError(err instanceof Error ? err.message : 'Failed to update user account.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const executeToggleUserActive = async () => {
+    if (!toggleTarget) return;
+    setBusy(true);
+    setToggleError(null);
+    try {
+      await apiFetch(`/api/v1/users/${toggleTarget.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ is_active: !toggleTarget.is_active }),
+      });
+      setNotice(
+        `${toggleTarget.name} marked ${toggleTarget.is_active ? 'Inactive' : 'Active'}.`
+      );
+      setToggleTarget(null);
+      await loadAll();
+    } catch (err) {
+      setToggleError(err instanceof Error ? err.message : 'Failed to update user status.');
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -205,25 +332,31 @@ export const ClientsAndTeamView: React.FC<ClientsAndTeamViewProps> = ({ onRefres
                   <th className="text-right px-4 py-2.5 font-medium">Cases</th>
                   <th className="text-right px-4 py-2.5 font-medium">Portfolio POS</th>
                   <th className="text-left px-4 py-2.5 font-medium">Status</th>
+                  <th className="text-right px-4 py-2.5 font-medium">Action</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {loading && clients.length === 0 ? (
                   <tr>
-                    <td colSpan={5} className="px-4 py-6 text-center text-slate-500">
+                    <td colSpan={6} className="px-4 py-6 text-center text-slate-500">
                       Loading clients...
                     </td>
                   </tr>
                 ) : clients.length === 0 ? (
                   <tr>
-                    <td colSpan={5} className="px-4 py-6 text-center text-slate-500">
+                    <td colSpan={6} className="px-4 py-6 text-center text-slate-500">
                       No clients added yet. Create your first financial client on the left.
                     </td>
                   </tr>
                 ) : (
                   clients.map((c) => (
-                    <tr key={c.id}>
-                      <td className="px-4 py-2.5 font-medium text-slate-900">{c.name}</td>
+                    <tr key={c.id} className="hover:bg-slate-50">
+                      <td className="px-4 py-2.5">
+                        <div className="font-medium text-slate-900">{c.name}</div>
+                        {c.contact_email && (
+                          <div className="text-xs text-slate-500">{c.contact_email}</div>
+                        )}
+                      </td>
                       <td className="px-4 py-2.5 font-mono text-xs text-slate-600">{c.code}</td>
                       <td className="px-4 py-2.5 text-right font-mono tabular-nums">
                         {formatNumber(c.total_cases)}
@@ -231,8 +364,22 @@ export const ClientsAndTeamView: React.FC<ClientsAndTeamViewProps> = ({ onRefres
                       <td className="px-4 py-2.5 text-right font-mono tabular-nums">
                         {formatPaise(c.total_pos_paise)}
                       </td>
-                      <td className="px-4 py-2.5 text-xs font-medium text-emerald-700">
+                      <td
+                        className={`px-4 py-2.5 text-xs font-medium ${
+                          c.is_active ? 'text-emerald-700' : 'text-red-700'
+                        }`}
+                      >
                         {c.is_active ? 'Active' : 'Inactive'}
+                      </td>
+                      <td className="px-4 py-2.5 text-right">
+                        <button
+                          type="button"
+                          onClick={() => openEditClient(c)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-blue-700 border border-blue-200 hover:bg-blue-50 rounded cursor-pointer whitespace-nowrap"
+                        >
+                          <Pencil className="w-3 h-3" />
+                          <span>Edit</span>
+                        </button>
                       </td>
                     </tr>
                   ))
@@ -355,7 +502,10 @@ export const ClientsAndTeamView: React.FC<ClientsAndTeamViewProps> = ({ onRefres
                 <div className="text-slate-600 mb-1">Authorized Clients</div>
                 <div className="flex flex-wrap gap-2">
                   {clients.map((c) => (
-                    <label key={c.id} className="flex items-center gap-1.5 bg-slate-50 px-2 py-1 border border-slate-200 rounded cursor-pointer">
+                    <label
+                      key={c.id}
+                      className="flex items-center gap-1.5 bg-slate-50 px-2 py-1 border border-slate-200 rounded cursor-pointer"
+                    >
                       <input
                         type="checkbox"
                         checked={uClientIds.includes(c.id)}
@@ -396,11 +546,12 @@ export const ClientsAndTeamView: React.FC<ClientsAndTeamViewProps> = ({ onRefres
                   <th className="text-right px-3 py-2.5 font-medium">Active / Max</th>
                   <th className="text-right px-3 py-2.5 font-medium">Active POS</th>
                   <th className="text-left px-3 py-2.5 font-medium">Status</th>
+                  <th className="text-right px-3 py-2.5 font-medium">Edit</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {users.map((u) => (
-                  <tr key={u.id}>
+                  <tr key={u.id} className="hover:bg-slate-50">
                     <td className="px-3 py-2.5">
                       <div className="font-medium text-slate-900">{u.name}</div>
                       <div className="text-xs text-slate-500">{u.email}</div>
@@ -409,6 +560,9 @@ export const ClientsAndTeamView: React.FC<ClientsAndTeamViewProps> = ({ onRefres
                     <td className="px-3 py-2.5 text-xs text-slate-600">
                       <div>
                         Cities: {u.eligible_cities.length > 0 ? u.eligible_cities.join(', ') : 'All'}
+                      </div>
+                      <div>
+                        Buckets: {u.eligible_buckets.length > 0 ? u.eligible_buckets.join(', ') : 'All'}
                       </div>
                       <div>
                         Weight: {u.default_weight} · {u.client_ids.length} client(s)
@@ -422,12 +576,25 @@ export const ClientsAndTeamView: React.FC<ClientsAndTeamViewProps> = ({ onRefres
                     </td>
                     <td className="px-3 py-2.5 text-xs">
                       <button
-                        onClick={() => toggleUserActive(u)}
+                        onClick={() => {
+                          setToggleError(null);
+                          setToggleTarget(u);
+                        }}
                         className={`font-medium underline cursor-pointer ${
                           u.is_active ? 'text-emerald-700' : 'text-red-700'
                         }`}
                       >
                         {u.is_active ? 'Active' : 'Inactive'}
+                      </button>
+                    </td>
+                    <td className="px-3 py-2.5 text-right">
+                      <button
+                        type="button"
+                        onClick={() => openEditUser(u)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-blue-700 border border-blue-200 hover:bg-blue-50 rounded cursor-pointer whitespace-nowrap"
+                      >
+                        <Pencil className="w-3 h-3" />
+                        <span>Edit</span>
                       </button>
                     </td>
                   </tr>
@@ -437,6 +604,303 @@ export const ClientsAndTeamView: React.FC<ClientsAndTeamViewProps> = ({ onRefres
           </div>
         </div>
       </div>
+
+      {/* Edit Client Modal */}
+      {editingClient && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+          <div
+            className="fixed inset-0 bg-slate-900/50"
+            onClick={() => {
+              if (!busy) setEditingClient(null);
+            }}
+          />
+          <form
+            onSubmit={handleSaveClient}
+            className="relative z-10 w-full max-w-md bg-white border border-slate-200 rounded-xl shadow-xl overflow-hidden"
+          >
+            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900">Edit Financial Client</h3>
+                <div className="text-xs font-mono text-slate-500 mt-0.5">{editingClient.code}</div>
+              </div>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => setEditingClient(null)}
+                className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 space-y-3 text-xs">
+              <div>
+                <label className="block text-slate-700 font-medium mb-1">Client / Institution Name *</label>
+                <input
+                  type="text"
+                  required
+                  value={editClientName}
+                  onChange={(e) => setEditClientName(e.target.value)}
+                  className="w-full px-3 py-2 border border-slate-300 rounded-md text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-slate-700 font-medium mb-1">Operations Contact Email</label>
+                <input
+                  type="email"
+                  value={editClientEmail}
+                  onChange={(e) => setEditClientEmail(e.target.value)}
+                  placeholder="Optional"
+                  className="w-full px-3 py-2 border border-slate-300 rounded-md text-sm"
+                />
+              </div>
+              <label className="flex items-center gap-2 pt-1 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={editClientActive}
+                  onChange={(e) => setEditClientActive(e.target.checked)}
+                />
+                <span className="text-slate-800 font-medium">Client Active</span>
+              </label>
+            </div>
+            <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => setEditingClient(null)}
+                className="px-3.5 py-2 text-xs font-medium bg-white border border-slate-300 rounded-lg cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={busy}
+                className="px-4 py-2 text-xs font-semibold bg-blue-700 hover:bg-blue-800 text-white rounded-lg cursor-pointer"
+              >
+                {busy ? 'Saving...' : 'Save Client Changes'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Edit User / Capacity / Permissions / Password Reset Modal */}
+      {editingUser && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+          <div
+            className="fixed inset-0 bg-slate-900/50"
+            onClick={() => {
+              if (!busy) setEditingUser(null);
+            }}
+          />
+          <form
+            onSubmit={handleSaveUser}
+            className="relative z-10 w-full max-w-xl bg-white border border-slate-200 rounded-xl shadow-xl overflow-hidden max-h-[90vh] flex flex-col"
+          >
+            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900">
+                  Edit Account, Capacity &amp; Client Access
+                </h3>
+                <div className="text-xs text-slate-500 mt-0.5">{editingUser.email}</div>
+              </div>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => setEditingUser(null)}
+                className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-3 text-xs overflow-y-auto">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-slate-700 font-medium mb-1">Full Name *</label>
+                  <input
+                    type="text"
+                    required
+                    value={euName}
+                    onChange={(e) => setEuName(e.target.value)}
+                    className="w-full px-3 py-1.5 border border-slate-300 rounded-md"
+                  />
+                </div>
+                <div>
+                  <label className="block text-slate-700 font-medium mb-1">Role (2 Roles Only)</label>
+                  <select
+                    value={euRole}
+                    onChange={(e) => setEuRole(e.target.value as 'EMPLOYEE' | 'MANAGEMENT')}
+                    className="w-full px-3 py-1.5 border border-slate-300 rounded-md bg-white"
+                  >
+                    <option value="EMPLOYEE">Employee</option>
+                    <option value="MANAGEMENT">Management</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-slate-700 font-medium mb-1">Base City</label>
+                  <input
+                    type="text"
+                    value={euCity}
+                    onChange={(e) => setEuCity(e.target.value)}
+                    className="w-full px-3 py-1.5 border border-slate-300 rounded-md"
+                  />
+                </div>
+                <div>
+                  <label className="block text-slate-700 font-medium mb-1">Mobile Number</label>
+                  <input
+                    type="text"
+                    value={euMobile}
+                    onChange={(e) => setEuMobile(e.target.value)}
+                    className="w-full px-3 py-1.5 border border-slate-300 rounded-md"
+                  />
+                </div>
+                <div>
+                  <label className="block text-slate-700 font-medium mb-1">Max Active Cases</label>
+                  <input
+                    type="number"
+                    min={1}
+                    value={euMaxCases}
+                    onChange={(e) => setEuMaxCases(e.target.value)}
+                    className="w-full px-3 py-1.5 border border-slate-300 rounded-md font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-slate-700 font-medium mb-1">Max Active POS (INR)</label>
+                  <input
+                    type="number"
+                    min={1}
+                    value={euMaxPosInr}
+                    onChange={(e) => setEuMaxPosInr(e.target.value)}
+                    className="w-full px-3 py-1.5 border border-slate-300 rounded-md font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-slate-700 font-medium mb-1">Default Weight</label>
+                  <input
+                    type="number"
+                    step="0.1"
+                    min={0.1}
+                    value={euWeight}
+                    onChange={(e) => setEuWeight(e.target.value)}
+                    className="w-full px-3 py-1.5 border border-slate-300 rounded-md font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-slate-700 font-medium mb-1">
+                    Reset Password (optional, min 8)
+                  </label>
+                  <input
+                    type="password"
+                    minLength={8}
+                    value={euPassword}
+                    onChange={(e) => setEuPassword(e.target.value)}
+                    placeholder="Leave blank to keep unchanged"
+                    className="w-full px-3 py-1.5 border border-slate-300 rounded-md"
+                  />
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="block text-slate-700 font-medium mb-1">
+                    Eligible Cities (comma-separated, blank = all)
+                  </label>
+                  <input
+                    type="text"
+                    value={euCities}
+                    onChange={(e) => setEuCities(e.target.value)}
+                    className="w-full px-3 py-1.5 border border-slate-300 rounded-md"
+                  />
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="block text-slate-700 font-medium mb-1">
+                    Eligible Buckets (comma-separated, blank = all)
+                  </label>
+                  <input
+                    type="text"
+                    value={euBuckets}
+                    onChange={(e) => setEuBuckets(e.target.value)}
+                    className="w-full px-3 py-1.5 border border-slate-300 rounded-md"
+                  />
+                </div>
+              </div>
+
+              {clients.length > 0 && (
+                <div>
+                  <div className="text-slate-700 font-medium mb-1">Authorized Financial Clients</div>
+                  <div className="flex flex-wrap gap-2">
+                    {clients.map((c) => (
+                      <label
+                        key={c.id}
+                        className="flex items-center gap-1.5 bg-slate-50 px-2.5 py-1 border border-slate-200 rounded cursor-pointer"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={euClientIds.includes(c.id)}
+                          onChange={() =>
+                            setEuClientIds((prev) =>
+                              prev.includes(c.id) ? prev.filter((id) => id !== c.id) : [...prev, c.id]
+                            )
+                          }
+                        />
+                        <span>{c.name}</span>
+                      </label>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => setEditingUser(null)}
+                className="px-3.5 py-2 text-xs font-medium bg-white border border-slate-300 rounded-lg cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={busy}
+                className="px-4 py-2 text-xs font-semibold bg-blue-700 hover:bg-blue-800 text-white rounded-lg cursor-pointer"
+              >
+                {busy ? 'Saving...' : 'Save Account Changes'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Confirm Account Status Toggle */}
+      <ConfirmActionModal
+        open={Boolean(toggleTarget)}
+        title={toggleTarget?.is_active ? 'Deactivate Team Account' : 'Reactivate Team Account'}
+        summary={
+          toggleTarget?.is_active
+            ? `Deactivating prevents ${toggleTarget.name} from logging in or receiving new allocations while preserving all historical ownership and payment records.`
+            : `Reactivating restores workspace login and allocation eligibility for ${toggleTarget?.name}.`
+        }
+        details={
+          toggleTarget
+            ? [
+                { label: 'User', value: toggleTarget.name },
+                { label: 'Email', value: toggleTarget.email },
+                { label: 'Role', value: toggleTarget.role_code },
+                { label: 'Active Cases', value: `${toggleTarget.active_cases}` },
+              ]
+            : []
+        }
+        confirmLabel={toggleTarget?.is_active ? 'Deactivate Account' : 'Activate Account'}
+        confirmTone={toggleTarget?.is_active ? 'danger' : 'emerald'}
+        showRemarks={false}
+        busy={busy}
+        error={toggleError}
+        onConfirm={executeToggleUserActive}
+        onCancel={() => {
+          if (!busy) {
+            setToggleTarget(null);
+            setToggleError(null);
+          }
+        }}
+      />
     </div>
   );
 };

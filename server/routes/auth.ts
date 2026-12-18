@@ -2,11 +2,13 @@ import { Router } from 'express';
 import { db, nowUtcIso, withTransaction } from '../db.ts';
 import {
   checkLoginRateLimit,
+  checkRateLimit,
   createSession,
   getAuthorizedClientIds,
   hashPassword,
   requireAuth,
   requireRole,
+  revokeAllUserSessions,
   revokeSession,
   verifyPassword,
 } from '../security.ts';
@@ -42,6 +44,12 @@ authRouter.get('/status', (_req, res) => {
 });
 
 authRouter.post('/bootstrap-admin', (req: AuthedRequest, res) => {
+  const clientIp = req.ip || 'unknown';
+  if (!checkRateLimit('bootstrap_admin', clientIp, 10, 60_000)) {
+    res.status(429).json({ error: 'Too many setup attempts. Please wait one minute.' });
+    return;
+  }
+
   const { organizationName, organizationCode, name, email, password, mobileNumber, city } = req.body ?? {};
   const cleanOrg = String(organizationName || 'Mahavtaar Enterprises').trim();
   const cleanCode = String(organizationCode || 'MAHAVTAAR')
@@ -145,13 +153,13 @@ authRouter.post('/bootstrap-admin', (req: AuthedRequest, res) => {
 
 authRouter.post('/login', (req: AuthedRequest, res) => {
   const clientIp = req.ip || 'unknown';
-  if (!checkLoginRateLimit(clientIp)) {
+  const email = String(req.body?.email || '').trim().toLowerCase();
+  const password = String(req.body?.password || '');
+
+  if (!checkLoginRateLimit(clientIp, email)) {
     res.status(429).json({ error: 'Too many login attempts. Please wait one minute.' });
     return;
   }
-
-  const email = String(req.body?.email || '').trim().toLowerCase();
-  const password = String(req.body?.password || '');
 
   if (!email || !password) {
     res.status(400).json({ error: 'Email and password are required.' });
@@ -257,6 +265,52 @@ authRouter.get('/me', requireAuth, (req: AuthedRequest, res) => {
       : [];
 
   res.json({ user, clients });
+});
+
+authRouter.post('/change-password', requireAuth, (req: AuthedRequest, res) => {
+  const userId = req.user!.id;
+  if (!checkRateLimit('change_password', String(userId), 10, 60_000)) {
+    res.status(429).json({ error: 'Too many password update attempts. Please wait one minute.' });
+    return;
+  }
+
+  const currentPassword = String(req.body?.currentPassword || '');
+  const newPassword = String(req.body?.newPassword || '');
+  if (!currentPassword || newPassword.length < 8) {
+    res.status(400).json({ error: 'Current password and a new password (min 8 chars) are required.' });
+    return;
+  }
+  if (currentPassword === newPassword) {
+    res.status(400).json({ error: 'New password must be different from your current password.' });
+    return;
+  }
+
+  const userRow = db
+    .prepare('SELECT id, password_hash FROM users WHERE id = ? AND organization_id = ?')
+    .get(userId, req.user!.organization_id) as { id: number; password_hash: string } | undefined;
+
+  if (!userRow || !verifyPassword(currentPassword, userRow.password_hash)) {
+    res.status(401).json({ error: 'Current password is incorrect.' });
+    return;
+  }
+
+  const currentToken = req.headers.authorization?.slice(7).trim();
+  const now = nowUtcIso();
+  withTransaction(() => {
+    db.prepare('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?').run(
+      hashPassword(newPassword),
+      now,
+      userId
+    );
+    revokeAllUserSessions(userId, currentToken);
+    auditFromReq(req, {
+      action: 'PASSWORD_CHANGED',
+      entityType: 'user',
+      entityId: userId,
+    });
+  });
+
+  res.json({ ok: true });
 });
 
 authRouter.post('/load-demo', requireAuth, requireRole('MANAGEMENT'), (req: AuthedRequest, res) => {

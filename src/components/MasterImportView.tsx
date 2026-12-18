@@ -20,6 +20,7 @@ const TARGET_FIELDS = [
   { key: 'city', label: 'City', required: false },
   { key: 'bucket', label: 'Bucket', required: false },
   { key: 'case_age_days', label: 'Case Age (Days)', required: false },
+  { key: 'current_owner', label: 'Current Owner (Optional Ownership Check)', required: false },
 ];
 
 export const MasterImportView: React.FC<MasterImportViewProps> = ({
@@ -40,7 +41,7 @@ export const MasterImportView: React.FC<MasterImportViewProps> = ({
     updateCount: number;
     errorCount: number;
     previewItems: Array<Record<string, unknown>>;
-    errors: Array<{ rowNumber: number; agreementId: string; errorMessage: string }>;
+    errors: Array<{ rowNumber: number; agreementId: string; errorCode?: string; errorMessage: string }>;
   } | null>(null);
 
   const [commitResult, setCommitResult] = useState<{ inserted: number; updated: number } | null>(null);
@@ -323,7 +324,8 @@ export const MasterImportView: React.FC<MasterImportViewProps> = ({
                 <ul className="text-xs text-red-700 space-y-1 max-h-32 overflow-y-auto font-mono">
                   {validation.errors.map((er, i) => (
                     <li key={i}>
-                      Row {er.rowNumber} ({er.agreementId || 'blank'}): {er.errorMessage}
+                      Row {er.rowNumber} ({er.agreementId || 'blank'})
+                      {er.errorCode ? ` [${er.errorCode}]` : ''}: {er.errorMessage}
                     </li>
                   ))}
                 </ul>

@@ -10,6 +10,14 @@ if (!fs.existsSync(DATA_DIR)) {
 const DB_PATH = path.join(DATA_DIR, 'mahavtaar.db');
 export const db = new DatabaseSync(DB_PATH);
 
+export function getUploadsBaseDir(): string {
+  const dir = path.resolve(process.cwd(), 'data', 'uploads');
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  return dir;
+}
+
 db.exec('PRAGMA journal_mode = WAL;');
 db.exec('PRAGMA foreign_keys = ON;');
 db.exec('PRAGMA busy_timeout = 5000;');
@@ -29,10 +37,12 @@ export function parseAmountToPaise(raw: unknown): number | null {
   if (!/^\d+(\.\d+)?$/.test(cleaned)) return null;
 
   const [wholePart, fracPart = ''] = cleaned.split('.');
-  const paddedFrac = (fracPart + '00').slice(0, 2);
-  const paise = Number(wholePart) * 100 + Number(paddedFrac);
-  if (!Number.isSafeInteger(paise) || paise < 0) return null;
-  return paise;
+  if (fracPart.length > 2) return null;
+
+  const paddedFrac = fracPart.padEnd(2, '0');
+  const paiseBig = BigInt(wholePart) * 100n + BigInt(paddedFrac);
+  if (paiseBig < 0n || paiseBig > BigInt(Number.MAX_SAFE_INTEGER)) return null;
+  return Number(paiseBig);
 }
 
 export function paiseToRupees(paise: number): number {
@@ -149,6 +159,8 @@ export function initSchema(): void {
       after_json TEXT,
       ip_address TEXT,
       request_ref TEXT,
+      prev_hash TEXT,
+      entry_hash TEXT,
       created_at TEXT NOT NULL
     );
 
@@ -169,12 +181,13 @@ export function initSchema(): void {
       current_owner_id INTEGER REFERENCES users(id),
       case_status TEXT NOT NULL DEFAULT 'Unassigned' CHECK (case_status IN (
         'Unassigned', 'Active', 'Release Requested', 'Ready to Assign',
-        'Already Paid', 'Rollback Assigned', 'Rollback Closed', 'Restricted / Under Review'
+        'Closed Settled', 'Rollback Assigned', 'Rollback Closed', 'Restricted / Under Review'
       )),
-      settlement_status TEXT NOT NULL DEFAULT 'Unsettled' CHECK (settlement_status IN (
-        'Unsettled', 'Partial Payment', 'Pending Settlement Review', 'Settled'
+      settlement_status TEXT NOT NULL DEFAULT 'UNPAID' CHECK (settlement_status IN (
+        'UNPAID', 'PARTIALLY_PAID', 'PENDING_SETTLEMENT_REVIEW', 'FULLY_SETTLED'
       )),
       is_locked INTEGER NOT NULL DEFAULT 0,
+      settlement_discrepancy_flag INTEGER NOT NULL DEFAULT 0,
       case_age_days INTEGER NOT NULL DEFAULT 0,
       version INTEGER NOT NULL DEFAULT 1,
       last_feedback TEXT,
@@ -202,6 +215,7 @@ export function initSchema(): void {
     );
 
     CREATE INDEX IF NOT EXISTS idx_attr_hist_case ON case_attributes_history(case_id, effective_from DESC);
+    CREATE INDEX IF NOT EXISTS idx_attr_hist_lookup ON case_attributes_history(case_id, attribute_name, effective_from DESC, id DESC);
 
     CREATE TABLE IF NOT EXISTS case_feedback (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -269,6 +283,7 @@ export function initSchema(): void {
 
     CREATE INDEX IF NOT EXISTS idx_ownership_interval ON case_ownership_history(case_id, assigned_at, released_at);
     CREATE INDEX IF NOT EXISTS idx_ownership_owner ON case_ownership_history(owner_id, released_at);
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_coh_single_active_owner ON case_ownership_history(case_id) WHERE released_at IS NULL;
 
     CREATE TABLE IF NOT EXISTS case_release_requests (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -372,6 +387,16 @@ export function initSchema(): void {
       created_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS allocation_batch_errors (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      batch_id INTEGER NOT NULL REFERENCES allocation_batches(id) ON DELETE CASCADE,
+      row_number INTEGER,
+      agreement_id TEXT,
+      error_message TEXT NOT NULL,
+      raw_json TEXT,
+      created_at TEXT NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS allocation_executives (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       batch_id INTEGER NOT NULL REFERENCES allocation_batches(id) ON DELETE CASCADE,
@@ -420,7 +445,16 @@ export function initSchema(): void {
       total_rows INTEGER NOT NULL DEFAULT 0,
       valid_rows INTEGER NOT NULL DEFAULT 0,
       error_rows INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'COMMITTED',
+      mapping_json TEXT,
       created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS payment_upload_staged_rows (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      upload_batch_id INTEGER NOT NULL REFERENCES payment_upload_batches(id) ON DELETE CASCADE,
+      row_number INTEGER NOT NULL,
+      raw_row_json TEXT NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS payment_transactions (
@@ -489,6 +523,21 @@ export function initSchema(): void {
       confirmed_by INTEGER NOT NULL,
       confirmed_at TEXT NOT NULL,
       remarks TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS case_settlement_events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      organization_id INTEGER NOT NULL,
+      client_id INTEGER NOT NULL,
+      case_id INTEGER NOT NULL REFERENCES cases(id) ON DELETE CASCADE,
+      old_settlement_status TEXT NOT NULL,
+      new_settlement_status TEXT NOT NULL,
+      old_case_status TEXT,
+      new_case_status TEXT,
+      actor_id INTEGER NOT NULL,
+      reason TEXT NOT NULL,
+      payment_transaction_id INTEGER,
+      created_at TEXT NOT NULL
     );
 
     CREATE TABLE IF NOT EXISTS rollback_cases (
@@ -599,7 +648,111 @@ export function initSchema(): void {
       eligible_buckets_json TEXT,
       updated_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS saved_filters (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      organization_id INTEGER NOT NULL REFERENCES organizations(id),
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      client_id INTEGER,
+      scope TEXT NOT NULL DEFAULT 'CASES',
+      name TEXT NOT NULL,
+      filters_json TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_saved_filters_user ON saved_filters(organization_id, user_id, scope);
   `);
+
+  // Safe idempotent column & enum migrations for pre-existing SQLite databases
+  const ensureColumn = (table: string, column: string, ddl: string) => {
+    const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === column)) {
+      db.exec(`ALTER TABLE ${table} ADD COLUMN ${ddl};`);
+    }
+  };
+  ensureColumn('payment_upload_batches', 'status', "status TEXT NOT NULL DEFAULT 'COMMITTED'");
+  ensureColumn('payment_upload_batches', 'mapping_json', 'mapping_json TEXT');
+  ensureColumn('audit_logs', 'prev_hash', 'prev_hash TEXT');
+  ensureColumn('audit_logs', 'entry_hash', 'entry_hash TEXT');
+
+  const casesTableSql = (
+    db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'cases'").get() as
+      | { sql: string }
+      | undefined
+  )?.sql;
+  if (casesTableSql && (casesTableSql.includes("'Already Paid'") || casesTableSql.includes("'Unsettled'"))) {
+    const hasDiscrepancyCol = (db.prepare('PRAGMA table_info(cases)').all() as Array<{ name: string }>).some(
+      (c) => c.name === 'settlement_discrepancy_flag'
+    );
+    db.exec('PRAGMA foreign_keys = OFF;');
+    try {
+      withTransaction(() => {
+        db.exec(`
+          CREATE TABLE cases_migrated (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            organization_id INTEGER NOT NULL REFERENCES organizations(id),
+            client_id INTEGER NOT NULL REFERENCES clients(id),
+            agreement_id TEXT NOT NULL,
+            customer_name TEXT NOT NULL,
+            mobile_number TEXT,
+            city TEXT,
+            bucket TEXT,
+            emi_amount_paise INTEGER NOT NULL DEFAULT 0,
+            principal_outstanding_paise INTEGER NOT NULL DEFAULT 0,
+            approximate_foreclosure_amount_paise INTEGER NOT NULL DEFAULT 0,
+            current_owner_id INTEGER REFERENCES users(id),
+            case_status TEXT NOT NULL DEFAULT 'Unassigned' CHECK (case_status IN (
+              'Unassigned', 'Active', 'Release Requested', 'Ready to Assign',
+              'Closed Settled', 'Rollback Assigned', 'Rollback Closed', 'Restricted / Under Review'
+            )),
+            settlement_status TEXT NOT NULL DEFAULT 'UNPAID' CHECK (settlement_status IN (
+              'UNPAID', 'PARTIALLY_PAID', 'PENDING_SETTLEMENT_REVIEW', 'FULLY_SETTLED'
+            )),
+            is_locked INTEGER NOT NULL DEFAULT 0,
+            settlement_discrepancy_flag INTEGER NOT NULL DEFAULT 0,
+            case_age_days INTEGER NOT NULL DEFAULT 0,
+            version INTEGER NOT NULL DEFAULT 1,
+            last_feedback TEXT,
+            last_contact_at TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE (organization_id, client_id, agreement_id)
+          );
+          INSERT INTO cases_migrated (
+            id, organization_id, client_id, agreement_id, customer_name, mobile_number, city, bucket,
+            emi_amount_paise, principal_outstanding_paise, approximate_foreclosure_amount_paise,
+            current_owner_id, case_status, settlement_status, is_locked, settlement_discrepancy_flag,
+            case_age_days, version, last_feedback, last_contact_at, created_at, updated_at
+          )
+          SELECT
+            id, organization_id, client_id, agreement_id, customer_name, mobile_number, city, bucket,
+            emi_amount_paise, principal_outstanding_paise, approximate_foreclosure_amount_paise,
+            current_owner_id,
+            CASE case_status WHEN 'Already Paid' THEN 'Closed Settled' ELSE case_status END,
+            CASE settlement_status
+              WHEN 'Unsettled' THEN 'UNPAID'
+              WHEN 'Partial Payment' THEN 'PARTIALLY_PAID'
+              WHEN 'Pending Settlement Review' THEN 'PENDING_SETTLEMENT_REVIEW'
+              WHEN 'Settled' THEN 'FULLY_SETTLED'
+              ELSE settlement_status
+            END,
+            is_locked,
+            ${hasDiscrepancyCol ? 'settlement_discrepancy_flag' : '0'},
+            case_age_days, version, last_feedback, last_contact_at, created_at, updated_at
+          FROM cases;
+          DROP TABLE cases;
+          ALTER TABLE cases_migrated RENAME TO cases;
+          CREATE INDEX IF NOT EXISTS idx_cases_scope ON cases(organization_id, client_id, case_status, bucket, city);
+          CREATE INDEX IF NOT EXISTS idx_cases_owner ON cases(current_owner_id, case_status);
+        `);
+      });
+    } finally {
+      db.exec('PRAGMA foreign_keys = ON;');
+    }
+  } else {
+    ensureColumn('cases', 'settlement_discrepancy_flag', 'settlement_discrepancy_flag INTEGER NOT NULL DEFAULT 0');
+  }
 
   const insertRole = db.prepare(
     'INSERT OR IGNORE INTO roles (code, name, description) VALUES (?, ?, ?)'

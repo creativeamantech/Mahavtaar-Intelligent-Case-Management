@@ -17,6 +17,6 @@ INSERT IGNORE INTO permissions (code, description) VALUES
   ('releases.request', 'Submit release requests for owned active cases'),
   ('releases.approve', 'Approve, reject, or return employee release requests'),
   ('payments.import', 'Upload payment sheets and resolve Paid/Unpaid decisions'),
-  ('settlements.confirm', 'Confirm full case settlement (Already Paid)'),
+  ('settlements.confirm', 'Confirm full case settlement (Closed Settled / FULLY_SETTLED)'),
   ('rollback.manage', 'Manage rollback assignments and reversals'),
   ('settings.manage', 'Manage clients, employees, capacities, and system settings');

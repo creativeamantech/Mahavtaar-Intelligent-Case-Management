@@ -1,9 +1,15 @@
 import crypto from 'node:crypto';
 import { Router } from 'express';
 import multer from 'multer';
-import * as XLSX from 'xlsx';
-import { db, nowUtcIso, withTransaction } from '../db.ts';
-import { requireAuth, requireRole, userCanAccessClient } from '../security.ts';
+import { db, nowUtcIso, parseAmountToPaise, withTransaction } from '../db.ts';
+import {
+  checkRateLimit,
+  requireAuth,
+  requireRole,
+  safeParseSpreadsheet,
+  sanitizeCsvCell,
+  userCanAccessClient,
+} from '../security.ts';
 import type { AuthedRequest } from '../security.ts';
 import { auditFromReq } from '../audit.ts';
 import {
@@ -42,6 +48,10 @@ function loadCandidateCases(
       maxForeclosure?: number;
       minAge?: number;
       maxAge?: number;
+      previousOwnerId?: number;
+      releaseReason?: string;
+      releaseDateFrom?: string;
+      releaseDateTo?: string;
     };
   }
 ): CandidateCase[] {
@@ -71,37 +81,53 @@ function loadCandidateCases(
       where.push('c.city = ?');
       params.push(f.city);
     }
-    if (f.minPos !== undefined && Number.isFinite(Number(f.minPos))) {
-      where.push('c.principal_outstanding_paise >= ?');
-      params.push(Math.round(Number(f.minPos) * 100));
-    }
-    if (f.maxPos !== undefined && Number.isFinite(Number(f.maxPos))) {
-      where.push('c.principal_outstanding_paise <= ?');
-      params.push(Math.round(Number(f.maxPos) * 100));
-    }
-    if (f.minEmi !== undefined && Number.isFinite(Number(f.minEmi))) {
-      where.push('c.emi_amount_paise >= ?');
-      params.push(Math.round(Number(f.minEmi) * 100));
-    }
-    if (f.maxEmi !== undefined && Number.isFinite(Number(f.maxEmi))) {
-      where.push('c.emi_amount_paise <= ?');
-      params.push(Math.round(Number(f.maxEmi) * 100));
-    }
-    if (f.minForeclosure !== undefined && Number.isFinite(Number(f.minForeclosure))) {
-      where.push('c.approximate_foreclosure_amount_paise >= ?');
-      params.push(Math.round(Number(f.minForeclosure) * 100));
-    }
-    if (f.maxForeclosure !== undefined && Number.isFinite(Number(f.maxForeclosure))) {
-      where.push('c.approximate_foreclosure_amount_paise <= ?');
-      params.push(Math.round(Number(f.maxForeclosure) * 100));
-    }
-    if (f.minAge !== undefined && Number.isFinite(Number(f.minAge))) {
+    const addMoneyFilter = (col: string, op: '>=' | '<=', raw: unknown, label: string) => {
+      if (raw !== undefined && raw !== null && String(raw).trim() !== '') {
+        const val = parseAmountToPaise(raw);
+        if (val === null) {
+          throw new Error(`Invalid ${label} amount "${String(raw)}". Use up to 2 decimal places.`);
+        }
+        where.push(`${col} ${op} ?`);
+        params.push(val);
+      }
+    };
+    addMoneyFilter('c.principal_outstanding_paise', '>=', f.minPos, 'min POS');
+    addMoneyFilter('c.principal_outstanding_paise', '<=', f.maxPos, 'max POS');
+    addMoneyFilter('c.emi_amount_paise', '>=', f.minEmi, 'min EMI');
+    addMoneyFilter('c.emi_amount_paise', '<=', f.maxEmi, 'max EMI');
+    addMoneyFilter('c.approximate_foreclosure_amount_paise', '>=', f.minForeclosure, 'min Foreclosure');
+    addMoneyFilter('c.approximate_foreclosure_amount_paise', '<=', f.maxForeclosure, 'max Foreclosure');
+    if (f.minAge !== undefined && f.minAge !== null && String(f.minAge) !== '' && Number.isFinite(Number(f.minAge))) {
       where.push('c.case_age_days >= ?');
       params.push(Math.round(Number(f.minAge)));
     }
-    if (f.maxAge !== undefined && Number.isFinite(Number(f.maxAge))) {
+    if (f.maxAge !== undefined && f.maxAge !== null && String(f.maxAge) !== '' && Number.isFinite(Number(f.maxAge))) {
       where.push('c.case_age_days <= ?');
       params.push(Math.round(Number(f.maxAge)));
+    }
+    if (f.previousOwnerId) {
+      where.push(
+        `EXISTS (SELECT 1 FROM case_release_history rh WHERE rh.id = (SELECT MAX(id) FROM case_release_history WHERE case_id = c.id) AND rh.previous_owner_id = ?)`
+      );
+      params.push(Number(f.previousOwnerId));
+    }
+    if (f.releaseReason) {
+      where.push(
+        `EXISTS (SELECT 1 FROM case_release_history rh WHERE rh.id = (SELECT MAX(id) FROM case_release_history WHERE case_id = c.id) AND rh.release_reason = ?)`
+      );
+      params.push(String(f.releaseReason));
+    }
+    if (f.releaseDateFrom) {
+      where.push(
+        `EXISTS (SELECT 1 FROM case_release_history rh WHERE rh.id = (SELECT MAX(id) FROM case_release_history WHERE case_id = c.id) AND rh.released_at >= ?)`
+      );
+      params.push(`${f.releaseDateFrom}T00:00:00.000Z`);
+    }
+    if (f.releaseDateTo) {
+      where.push(
+        `EXISTS (SELECT 1 FROM case_release_history rh WHERE rh.id = (SELECT MAX(id) FROM case_release_history WHERE case_id = c.id) AND rh.released_at <= ?)`
+      );
+      params.push(`${f.releaseDateTo}T23:59:59.999Z`);
     }
   }
 
@@ -201,19 +227,79 @@ function savePreviewSnapshot(params: {
   return token;
 }
 
+allocationsRouter.get('/filters-meta', (req: AuthedRequest, res) => {
+  const clientId = Number(req.query.clientId);
+  if (!clientId || !userCanAccessClient(req.user!, clientId)) {
+    res.status(400).json({ error: 'Valid authorized clientId is required.' });
+    return;
+  }
+  const orgId = req.user!.organization_id;
+  const buckets = (
+    db
+      .prepare(
+        "SELECT DISTINCT bucket FROM cases WHERE organization_id = ? AND client_id = ? AND bucket IS NOT NULL AND bucket != '' ORDER BY bucket ASC"
+      )
+      .all(orgId, clientId) as { bucket: string }[]
+  ).map((r) => r.bucket);
+
+  const cities = (
+    db
+      .prepare(
+        "SELECT DISTINCT city FROM cases WHERE organization_id = ? AND client_id = ? AND city IS NOT NULL AND city != '' ORDER BY city ASC"
+      )
+      .all(orgId, clientId) as { city: string }[]
+  ).map((r) => r.city);
+
+  const previousExecutives = db
+    .prepare(
+      `SELECT DISTINCT u.id, u.name
+       FROM case_release_history rh
+       JOIN users u ON u.id = rh.previous_owner_id
+       WHERE rh.organization_id = ? AND rh.client_id = ?
+       ORDER BY u.name ASC`
+    )
+    .all(orgId, clientId) as Array<{ id: number; name: string }>;
+
+  const releaseReasons = (
+    db
+      .prepare(
+        `SELECT DISTINCT release_reason FROM case_release_history
+         WHERE organization_id = ? AND client_id = ? AND release_reason IS NOT NULL AND release_reason != ''
+         ORDER BY release_reason ASC`
+      )
+      .all(orgId, clientId) as { release_reason: string }[]
+  ).map((r) => r.release_reason);
+
+  res.json({ buckets, cities, previousExecutives, releaseReasons });
+});
+
 allocationsRouter.post('/select-summary', (req: AuthedRequest, res) => {
   const clientId = Number(req.body?.clientId);
   if (!clientId || !userCanAccessClient(req.user!, clientId)) {
     res.status(400).json({ error: 'Valid authorized clientId is required.' });
     return;
   }
-  const cases = loadCandidateCases(req.user!.organization_id, clientId, req.body?.selection || {});
-  const totalPosPaise = cases.reduce((acc, c) => acc + c.principal_outstanding_paise, 0);
-  res.json({
-    selectedCount: cases.length,
-    totalPosPaise,
-    sampleCases: cases.slice(0, 50),
-  });
+  try {
+    const cases = loadCandidateCases(req.user!.organization_id, clientId, req.body?.selection || {});
+    const totalPosPaise = cases.reduce((acc, c) => acc + c.principal_outstanding_paise, 0);
+    const searchExclude = String(req.body?.excludeSearch || '').trim().toLowerCase();
+    const filteredForList = searchExclude
+      ? cases.filter(
+          (c) =>
+            c.agreement_id.toLowerCase().includes(searchExclude) ||
+            c.customer_name.toLowerCase().includes(searchExclude) ||
+            (c.city || '').toLowerCase().includes(searchExclude)
+        )
+      : cases;
+
+    res.json({
+      selectedCount: cases.length,
+      totalPosPaise,
+      sampleCases: filteredForList.slice(0, 120),
+    });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid filter parameters.' });
+  }
 });
 
 allocationsRouter.post('/preview', (req: AuthedRequest, res) => {
@@ -329,9 +415,11 @@ allocationsRouter.post('/commit', (req: AuthedRequest, res) => {
           );
         }
         if (
-          live.case_status === 'Already Paid' ||
-          live.settlement_status === 'Settled' ||
+          live.case_status === 'Closed Settled' ||
+          live.settlement_status === 'FULLY_SETTLED' ||
           live.case_status === 'Release Requested' ||
+          live.case_status === 'Rollback Assigned' ||
+          live.case_status === 'Rollback Closed' ||
           Number(live.is_locked) === 1
         ) {
           throw new Error(`Case ${a.agreementId} is no longer eligible (${live.case_status}).`);
@@ -446,7 +534,12 @@ allocationsRouter.post('/commit', (req: AuthedRequest, res) => {
         clientId,
         batchId,
         req.user!.id,
-        JSON.stringify({ method: previewRow.method, totalCases: assignments.length, totalPosPaise }),
+        JSON.stringify({
+          method: previewRow.method,
+          totalCases: assignments.length,
+          totalPosPaise,
+          overrideCapacity: Boolean(config.overrideCapacity),
+        }),
         now
       );
 
@@ -457,7 +550,12 @@ allocationsRouter.post('/commit', (req: AuthedRequest, res) => {
         action: 'ALLOCATION_COMMITTED',
         entityType: 'allocation_batch',
         entityId: batchId,
-        after: { method: previewRow.method, totalCases: assignments.length, totalPosPaise },
+        after: {
+          method: previewRow.method,
+          totalCases: assignments.length,
+          totalPosPaise,
+          overrideCapacity: Boolean(config.overrideCapacity),
+        },
       });
 
       return { batchId, totalCases: assignments.length, totalPosPaise };
@@ -484,12 +582,57 @@ allocationsRouter.get('/bulk-template.csv', (_req, res) => {
   res.send(csv);
 });
 
+allocationsRouter.post('/bulk-parse', upload.single('file'), (req: AuthedRequest, res) => {
+  if (!checkRateLimit('bulk-alloc', String(req.user!.id), 20, 60_000)) {
+    res.status(429).json({ error: 'Too many bulk allocation uploads. Please wait a minute.' });
+    return;
+  }
+  const clientId = Number(req.body?.clientId);
+  if (!clientId || !userCanAccessClient(req.user!, clientId)) {
+    res.status(400).json({ error: 'Valid authorized clientId is required.' });
+    return;
+  }
+  if (!req.file) {
+    res.status(400).json({ error: 'Please upload an Excel or CSV file to inspect columns.' });
+    return;
+  }
+  try {
+    const parsed = safeParseSpreadsheet(req.file.buffer, req.file.originalname);
+    const rows = parsed.rows;
+    const headers = parsed.headers;
+    const agrCandidates = headers.filter((k) => /agreement|lan|account|loan/i.test(k));
+    const execCandidates = headers.filter((k) => /executive|owner|employee|agent|user/i.test(k));
+    const agreementCol = agrCandidates[0] || headers[0] || '';
+    const executiveCol = execCandidates[0] || headers[1] || '';
+    const ambiguous = agrCandidates.length !== 1 || execCandidates.length > 1;
+
+    res.json({
+      fileName: req.file.originalname,
+      totalRows: rows.length,
+      headers,
+      sampleRows: rows.slice(0, 6),
+      suggestedMapping: { agreementCol, executiveCol },
+      ambiguous,
+    });
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? `Could not read spreadsheet: ${err.message}` : 'Invalid spreadsheet.',
+    });
+  }
+});
+
 allocationsRouter.post('/bulk-validate', upload.single('file'), (req: AuthedRequest, res) => {
+  if (!checkRateLimit('bulk-alloc', String(req.user!.id), 20, 60_000)) {
+    res.status(429).json({ error: 'Too many bulk allocation validations. Please wait a minute.' });
+    return;
+  }
   const clientId = Number(req.body?.clientId);
   const mode = String(req.body?.mode || 'PASTE'); // EXCEL or PASTE
   const allowReassign = req.body?.allowReassign === 'true' || req.body?.allowReassign === true;
   const defaultExecutiveId = req.body?.defaultExecutiveId ? Number(req.body.defaultExecutiveId) : null;
   const stripInvalid = req.body?.stripInvalid === 'true' || req.body?.stripInvalid === true;
+  const explicitAgrCol = req.body?.agreementCol ? String(req.body.agreementCol) : '';
+  const explicitExecCol = req.body?.executiveCol ? String(req.body.executiveCol) : '';
 
   if (!clientId || !userCanAccessClient(req.user!, clientId)) {
     res.status(400).json({ error: 'Valid authorized clientId is required.' });
@@ -506,19 +649,28 @@ allocationsRouter.post('/bulk-validate', upload.single('file'), (req: AuthedRequ
       return;
     }
     fileName = req.file.originalname;
-    const wb = XLSX.read(req.file.buffer, { type: 'buffer' });
-    const sheet = wb.Sheets[wb.SheetNames[0]];
-    const rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, { defval: '' });
-    rows.forEach((r, idx) => {
-      const keys = Object.keys(r);
-      const agrKey = keys.find((k) => /agreement|lan|account|loan/i.test(k)) || keys[0];
-      const execKey = keys.find((k) => /executive|owner|employee|agent|user/i.test(k)) || keys[1];
-      parsedPairs.push({
-        rowNumber: idx + 2,
-        agreementId: String(r[agrKey] ?? '').trim(),
-        executiveName: execKey ? String(r[execKey] ?? '').trim() : '',
+    try {
+      const parsed = safeParseSpreadsheet(req.file.buffer, req.file.originalname);
+      parsed.rows.forEach((r, idx) => {
+        const keys = Object.keys(r);
+        const agrKey = explicitAgrCol && keys.includes(explicitAgrCol)
+          ? explicitAgrCol
+          : keys.find((k) => /agreement|lan|account|loan/i.test(k)) || keys[0];
+        const execKey = explicitExecCol && keys.includes(explicitExecCol)
+          ? explicitExecCol
+          : keys.find((k) => /executive|owner|employee|agent|user/i.test(k)) || keys[1];
+        parsedPairs.push({
+          rowNumber: idx + 2,
+          agreementId: String(r[agrKey] ?? '').trim(),
+          executiveName: execKey ? String(r[execKey] ?? '').trim() : '',
+        });
       });
-    });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? `Could not read spreadsheet: ${err.message}` : 'Invalid spreadsheet.',
+      });
+      return;
+    }
   } else {
     const rawText = String(req.body?.pasteText || '').trim();
     if (!rawText) {
@@ -587,8 +739,8 @@ allocationsRouter.post('/bulk-validate', upload.single('file'), (req: AuthedRequ
       errors.push({ ...row, errorCode: 'AGREEMENT_NOT_FOUND', errorMessage: 'Agreement ID not found for selected client' });
       continue;
     }
-    if (caseRow.case_status === 'Already Paid' || caseRow.settlement_status === 'Settled') {
-      errors.push({ ...row, errorCode: 'CASE_SETTLED', errorMessage: 'Case is already settled (Already Paid)' });
+    if (caseRow.case_status === 'Closed Settled' || caseRow.settlement_status === 'FULLY_SETTLED') {
+      errors.push({ ...row, errorCode: 'CASE_SETTLED', errorMessage: 'Case is already closed & settled (FULLY_SETTLED)' });
       continue;
     }
     if (caseRow.case_status === 'Rollback Assigned' || caseRow.case_status === 'Rollback Closed' || caseRow.is_locked) {
@@ -650,8 +802,63 @@ allocationsRouter.post('/bulk-validate', upload.single('file'), (req: AuthedRequ
   }
 
   let previewToken: string | null = null;
-  if (validAssignments.length > 0 && (errors.length === 0 || stripInvalid)) {
-    const methodLabel = mode === 'EXCEL' ? 'BULK_EXCEL' : 'BULK_PASTE';
+  let failedBatchId: number | null = null;
+  const methodLabel = mode === 'EXCEL' ? 'BULK_EXCEL' : 'BULK_PASTE';
+
+  if (errors.length > 0 && !stripInvalid) {
+    // Log failed batch atomically for full audit traceability & server-side CSV error export
+    const now = nowUtcIso();
+    failedBatchId = withTransaction(() => {
+      const batchRes = db
+        .prepare(
+          `INSERT INTO allocation_batches (
+            organization_id, client_id, method, import_method, original_file_name,
+            operator_id, config_json, total_cases, total_pos_paise, status, error_summary, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 'FAILED', ?, ?)`
+        )
+        .run(
+          orgId,
+          clientId,
+          methodLabel,
+          methodLabel,
+          fileName,
+          req.user!.id,
+          JSON.stringify({ allowReassign, defaultExecutiveId, explicitAgrCol, explicitExecCol }),
+          parsedPairs.length,
+          `${errors.length} validation error(s) blocked strict batch`,
+          now
+        );
+      const fId = Number(batchRes.lastInsertRowid);
+      const errStmt = db.prepare(
+        `INSERT INTO allocation_batch_errors (
+          batch_id, row_number, agreement_id, error_message, raw_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?)`
+      );
+      for (const e of errors) {
+        errStmt.run(
+          fId,
+          e.rowNumber,
+          e.agreementId || `ROW_${e.rowNumber}`,
+          e.errorMessage,
+          JSON.stringify({ executive_name: e.executiveName || null, error_code: e.errorCode }),
+          now
+        );
+      }
+      db.prepare(
+        `INSERT INTO allocation_audit (organization_id, client_id, batch_id, operator_id, action, details_json, created_at)
+         VALUES (?, ?, ?, ?, 'ALLOCATION_BULK_FAILED', ?, ?)`
+      ).run(orgId, clientId, fId, req.user!.id, JSON.stringify({ errorCount: errors.length, validCount: validAssignments.length }), now);
+
+      auditFromReq(req, {
+        clientId,
+        action: 'ALLOCATION_BULK_FAILED',
+        entityType: 'allocation_batch',
+        entityId: fId,
+        after: { errorCount: errors.length, totalRows: parsedPairs.length },
+      });
+      return fId;
+    });
+  } else if (validAssignments.length > 0 && (errors.length === 0 || stripInvalid)) {
     previewToken = savePreviewSnapshot({
       organizationId: orgId,
       clientId,
@@ -671,6 +878,7 @@ allocationsRouter.post('/bulk-validate', upload.single('file'), (req: AuthedRequ
     validAssignments: validAssignments.slice(0, 100),
     errors,
     previewToken,
+    failedBatchId,
   });
 });
 
@@ -689,10 +897,32 @@ allocationsRouter.get('/strategies', (req: AuthedRequest, res) => {
     )
     .all(orgId) as Array<Record<string, unknown>>;
 
+  const rulesRows = db
+    .prepare(
+      `SELECT r.* FROM allocation_strategy_rules r
+       JOIN allocation_strategies s ON s.id = r.strategy_id
+       WHERE s.organization_id = ?
+       ORDER BY r.rule_order ASC`
+    )
+    .all(orgId) as Array<Record<string, unknown>>;
+
+  const ruleMap = new Map<number, Array<Record<string, unknown>>>();
+  for (const r of rulesRows) {
+    const sid = Number(r.strategy_id);
+    const list = ruleMap.get(sid) ?? [];
+    list.push({
+      rule_order: r.rule_order,
+      rule_type: r.rule_type,
+      rule_config: JSON.parse(String(r.rule_config_json || '{}')),
+    });
+    ruleMap.set(sid, list);
+  }
+
   res.json({
     strategies: rows.map((r) => ({
       ...r,
       config: JSON.parse(String(r.config_json || '{}')),
+      rules: ruleMap.get(Number(r.id)) ?? [],
     })),
   });
 });
@@ -702,7 +932,14 @@ allocationsRouter.post('/strategies', (req: AuthedRequest, res) => {
   const description = req.body?.description ? String(req.body.description).trim() : null;
   const method = String(req.body?.method || '').trim();
   const clientId = req.body?.clientId ? Number(req.body.clientId) : null;
-  const config = req.body?.config || {};
+  const rawConfig = { ...(req.body?.config || {}) } as Record<string, unknown>;
+  // Never store raw caseIds snapshots inside reusable strategy templates
+  if (rawConfig.filters && typeof rawConfig.filters === 'object') {
+    const fCopy = { ...(rawConfig.filters as Record<string, unknown>) };
+    delete fCopy.caseIds;
+    delete fCopy.excludeCaseIds;
+    rawConfig.filters = fCopy;
+  }
 
   if (!name || !method) {
     res.status(400).json({ error: 'Strategy name and allocation method are required.' });
@@ -710,23 +947,43 @@ allocationsRouter.post('/strategies', (req: AuthedRequest, res) => {
   }
 
   const now = nowUtcIso();
-  const info = db
-    .prepare(
-      `INSERT INTO allocation_strategies (
-        organization_id, client_id, name, description, method, config_json, created_by, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    )
-    .run(req.user!.organization_id, clientId, name, description, method, JSON.stringify(config), req.user!.id, now, now);
+  const strategyId = withTransaction(() => {
+    const info = db
+      .prepare(
+        `INSERT INTO allocation_strategies (
+          organization_id, client_id, name, description, method, config_json, created_by, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        req.user!.organization_id,
+        clientId,
+        name,
+        description,
+        method,
+        JSON.stringify(rawConfig),
+        req.user!.id,
+        now,
+        now
+      );
+    const sid = Number(info.lastInsertRowid);
 
-  auditFromReq(req, {
-    clientId,
-    action: 'ALLOCATION_STRATEGY_SAVED',
-    entityType: 'allocation_strategy',
-    entityId: Number(info.lastInsertRowid),
-    after: { name, method },
+    db.prepare(
+      `INSERT INTO allocation_strategy_rules (strategy_id, rule_order, rule_type, rule_config_json)
+       VALUES (?, 1, ?, ?)`
+    ).run(sid, method, JSON.stringify(rawConfig));
+
+    auditFromReq(req, {
+      clientId,
+      action: 'ALLOCATION_STRATEGY_SAVED',
+      entityType: 'allocation_strategy',
+      entityId: sid,
+      after: { name, method },
+    });
+
+    return sid;
   });
 
-  res.status(201).json({ id: Number(info.lastInsertRowid) });
+  res.status(201).json({ id: strategyId });
 });
 
 allocationsRouter.delete('/strategies/:id', (req: AuthedRequest, res) => {
@@ -761,4 +1018,101 @@ allocationsRouter.get('/batches', (req: AuthedRequest, res) => {
     )
     .all(orgId);
   res.json({ batches: rows });
+});
+
+allocationsRouter.get('/batches/:batchId', (req: AuthedRequest, res) => {
+  const batchId = Number(req.params.batchId);
+  const orgId = req.user!.organization_id;
+  const batch = db
+    .prepare(
+      `SELECT ab.*, u.name AS operator_name, cl.name AS client_name
+       FROM allocation_batches ab
+       JOIN users u ON u.id = ab.operator_id
+       JOIN clients cl ON cl.id = ab.client_id
+       WHERE ab.id = ? AND ab.organization_id = ?`
+    )
+    .get(batchId, orgId);
+
+  if (!batch) {
+    res.status(404).json({ error: 'Allocation batch not found.' });
+    return;
+  }
+
+  const items = db
+    .prepare(
+      `SELECT abi.*, prev_u.name AS previous_owner_name, new_u.name AS new_owner_name
+       FROM allocation_batch_items abi
+       LEFT JOIN users prev_u ON prev_u.id = abi.previous_owner_id
+       LEFT JOIN users new_u ON new_u.id = abi.new_owner_id
+       WHERE abi.batch_id = ?
+       ORDER BY abi.id ASC
+       LIMIT 200`
+    )
+    .all(batchId);
+
+  const rawErrors = db
+    .prepare(
+      `SELECT id, batch_id, row_number, agreement_id, error_message, raw_json, created_at
+       FROM allocation_batch_errors
+       WHERE batch_id = ?
+       ORDER BY id ASC
+       LIMIT 500`
+    )
+    .all(batchId) as Array<Record<string, unknown>>;
+
+  const errors = rawErrors.map((e) => {
+    const raw = JSON.parse(String(e.raw_json || '{}')) as { executive_name?: string | null; error_code?: string };
+    return {
+      id: e.id,
+      batch_id: e.batch_id,
+      row_number: e.row_number,
+      agreement_id: e.agreement_id,
+      executive_name: raw.executive_name ?? null,
+      error_code: raw.error_code ?? 'VALIDATION_ERROR',
+      error_message: e.error_message,
+      created_at: e.created_at,
+    };
+  });
+
+  const executives = db
+    .prepare(
+      `SELECT ae.*, u.name AS executive_name
+       FROM allocation_executives ae
+       JOIN users u ON u.id = ae.executive_id
+       WHERE ae.batch_id = ?
+       ORDER BY ae.assigned_pos_paise DESC`
+    )
+    .all(batchId);
+
+  res.json({ batch, items, errors, executives });
+});
+
+allocationsRouter.get('/batches/:batchId/errors.csv', (req: AuthedRequest, res) => {
+  const batchId = Number(req.params.batchId);
+  const batch = db
+    .prepare('SELECT id FROM allocation_batches WHERE id = ? AND organization_id = ?')
+    .get(batchId, req.user!.organization_id);
+  if (!batch) {
+    res.status(404).json({ error: 'Allocation batch not found.' });
+    return;
+  }
+  const items = db
+    .prepare(
+      'SELECT row_number, agreement_id, error_message, raw_json FROM allocation_batch_errors WHERE batch_id = ? ORDER BY id ASC'
+    )
+    .all(batchId) as Array<Record<string, unknown>>;
+
+  const lines = ['Row Number,Agreement ID,Executive Name,Error Code,Error Message'];
+  for (const r of items) {
+    const raw = JSON.parse(String(r.raw_json || '{}')) as { executive_name?: string | null; error_code?: string };
+    lines.push(
+      [r.row_number, r.agreement_id, raw.executive_name || '', raw.error_code || 'VALIDATION_ERROR', r.error_message]
+        .map(sanitizeCsvCell)
+        .join(',')
+    );
+  }
+
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="bulk_allocation_errors_${batchId}.csv"`);
+  res.send(lines.join('\n'));
 });

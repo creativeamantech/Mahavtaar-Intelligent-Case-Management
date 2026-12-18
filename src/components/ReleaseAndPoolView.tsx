@@ -7,9 +7,11 @@ import {
   Plus,
   Send,
   RefreshCw,
+  RotateCcw,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 import { formatIstDateTime, formatNumber, formatPaise } from '../lib/format';
+import { ConfirmActionModal, type ConfirmActionDetail } from './ConfirmActionModal';
 import type { AuthUser, CaseRecord, ClientRecord } from '../types';
 
 interface ReleaseAndPoolViewProps {
@@ -67,6 +69,19 @@ interface ReadyPoolRow {
   days_in_ready_to_assign: number;
 }
 
+interface PendingConfirm {
+  title: string;
+  summary: string;
+  details: ConfirmActionDetail[];
+  confirmLabel: string;
+  confirmTone: 'primary' | 'danger' | 'amber' | 'emerald';
+  showRemarks: boolean;
+  requireRemarks?: boolean;
+  remarksLabel?: string;
+  initialRemarks?: string;
+  onExecute: (remarks: string) => Promise<void>;
+}
+
 export const ReleaseAndPoolView: React.FC<ReleaseAndPoolViewProps> = ({
   user,
   clients,
@@ -87,10 +102,17 @@ export const ReleaseAndPoolView: React.FC<ReleaseAndPoolViewProps> = ({
     buckets: string[];
     cities: string[];
     reasons: string[];
-  }>({ buckets: [], cities: [], reasons: [] });
+    previousExecutives: Array<{ id: number; name: string }>;
+  }>({ buckets: [], cities: [], reasons: [], previousExecutives: [] });
+
   const [poolCity, setPoolCity] = useState('');
   const [poolBucket, setPoolBucket] = useState('');
   const [poolReason, setPoolReason] = useState('');
+  const [poolPrevExecId, setPoolPrevExecId] = useState('');
+  const [poolMinPos, setPoolMinPos] = useState('');
+  const [poolMaxPos, setPoolMaxPos] = useState('');
+  const [poolDateFrom, setPoolDateFrom] = useState('');
+  const [poolDateTo, setPoolDateTo] = useState('');
   const [selectedPoolIds, setSelectedPoolIds] = useState<number[]>([]);
 
   const [reasons, setReasons] = useState<string[]>([]);
@@ -103,8 +125,17 @@ export const ReleaseAndPoolView: React.FC<ReleaseAndPoolViewProps> = ({
   const [lastFeedback, setLastFeedback] = useState('');
   const [remarks, setRemarks] = useState('');
 
+  // Employee clarification resubmit form
+  const [resubmitId, setResubmitId] = useState<number | null>(null);
+  const [resubmitReason, setResubmitReason] = useState('');
+  const [resubmitFeedback, setResubmitFeedback] = useState('');
+  const [resubmitRemarks, setResubmitRemarks] = useState('');
+
   // Management review remarks per request
   const [reviewRemarksMap, setReviewRemarksMap] = useState<Record<number, string>>({});
+
+  const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(null);
+  const [confirmError, setConfirmError] = useState<string | null>(null);
 
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -142,14 +173,29 @@ export const ReleaseAndPoolView: React.FC<ReleaseAndPoolViewProps> = ({
         if (poolCity) poolQs.set('city', poolCity);
         if (poolBucket) poolQs.set('bucket', poolBucket);
         if (poolReason) poolQs.set('releaseReason', poolReason);
+        if (poolPrevExecId) poolQs.set('previousOwnerId', poolPrevExecId);
+        if (poolMinPos) poolQs.set('minPos', poolMinPos);
+        if (poolMaxPos) poolQs.set('maxPos', poolMaxPos);
+        if (poolDateFrom) poolQs.set('dateFrom', poolDateFrom);
+        if (poolDateTo) poolQs.set('dateTo', poolDateTo);
         const poolRes = await apiFetch<{
           rows: ReadyPoolRow[];
           totalPosPaise: number;
-          facets: { buckets: string[]; cities: string[]; reasons: string[] };
+          facets: {
+            buckets: string[];
+            cities: string[];
+            reasons: string[];
+            previousExecutives?: Array<{ id: number; name: string }>;
+          };
         }>(`/api/v1/releases/ready-pool?${poolQs.toString()}`);
         setPoolRows(poolRes.rows);
         setPoolPosPaise(poolRes.totalPosPaise);
-        setPoolFacets(poolRes.facets);
+        setPoolFacets({
+          buckets: poolRes.facets.buckets || [],
+          cities: poolRes.facets.cities || [],
+          reasons: poolRes.facets.reasons || [],
+          previousExecutives: poolRes.facets.previousExecutives || [],
+        });
       } else {
         const caseQs = new URLSearchParams({ caseStatus: 'Active', pageSize: '100' });
         if (selectedClientId) caseQs.set('clientId', String(selectedClientId));
@@ -165,9 +211,21 @@ export const ReleaseAndPoolView: React.FC<ReleaseAndPoolViewProps> = ({
 
   useEffect(() => {
     loadAll();
-  }, [selectedClientId, statusFilter, poolCity, poolBucket, poolReason, isMgmt]);
+  }, [
+    selectedClientId,
+    statusFilter,
+    poolCity,
+    poolBucket,
+    poolReason,
+    poolPrevExecId,
+    poolMinPos,
+    poolMaxPos,
+    poolDateFrom,
+    poolDateTo,
+    isMgmt,
+  ]);
 
-  const handleSubmitRelease = async (e: React.FormEvent) => {
+  const handleSubmitRelease = (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
     setMessage(null);
@@ -175,52 +233,143 @@ export const ReleaseAndPoolView: React.FC<ReleaseAndPoolViewProps> = ({
       setError('Select at least one active case.');
       return;
     }
-    setBusy(true);
-    try {
-      await apiFetch('/api/v1/releases', {
-        method: 'POST',
-        body: JSON.stringify({
-          caseIds: chosenCaseIds,
-          releaseReason,
-          lastFeedback,
-          remarks,
-        }),
-      });
-      setMessage(`Submitted ${chosenCaseIds.length} case(s) for Management release approval.`);
-      setChosenCaseIds([]);
-      setLastFeedback('');
-      setRemarks('');
-      onClearPreselection?.();
-      await loadAll();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to submit release request.');
-    } finally {
-      setBusy(false);
+    if (!releaseReason || !lastFeedback.trim() || !remarks.trim()) {
+      setError('Release reason, last feedback, and remarks are required.');
+      return;
     }
+    const chosenPos = myActiveCases
+      .filter((c) => chosenCaseIds.includes(c.id))
+      .reduce((acc, c) => acc + c.principal_outstanding_paise, 0);
+
+    setConfirmError(null);
+    setPendingConfirm({
+      title: 'Confirm Case Release Submission',
+      summary:
+        'Case ownership stays with you while the request is in Review. Management approval moves the cases to the Ready-to-Assign pool.',
+      details: [
+        { label: 'Cases Selected', value: `${chosenCaseIds.length}` },
+        { label: 'Combined POS', value: formatPaise(chosenPos) },
+        { label: 'Release Reason', value: releaseReason },
+      ],
+      confirmLabel: 'Submit Release Request',
+      confirmTone: 'amber',
+      showRemarks: true,
+      requireRemarks: true,
+      remarksLabel: 'Justification Remarks',
+      initialRemarks: remarks.trim(),
+      onExecute: async (finalRemarks) => {
+        await apiFetch('/api/v1/releases', {
+          method: 'POST',
+          body: JSON.stringify({
+            caseIds: chosenCaseIds,
+            releaseReason,
+            lastFeedback: lastFeedback.trim(),
+            remarks: finalRemarks,
+          }),
+        });
+        setMessage(`Submitted ${chosenCaseIds.length} case(s) for Management release approval.`);
+        setChosenCaseIds([]);
+        setLastFeedback('');
+        setRemarks('');
+        onClearPreselection?.();
+        await loadAll();
+      },
+    });
   };
 
-  const handleReview = async (
-    reqId: number,
-    decision: 'APPROVE' | 'REJECT' | 'CLARIFICATION_REQUESTED'
-  ) => {
-    setBusy(true);
+  const openResubmitEditor = (rr: ReleaseRequestRow) => {
+    setResubmitId(rr.id);
+    setResubmitReason(rr.release_reason);
+    setResubmitFeedback(rr.last_feedback);
+    setResubmitRemarks(rr.remarks);
     setError(null);
     setMessage(null);
-    try {
-      await apiFetch(`/api/v1/releases/${reqId}/review`, {
-        method: 'POST',
-        body: JSON.stringify({
-          decision,
-          reviewRemarks: reviewRemarksMap[reqId] || '',
-        }),
-      });
-      setMessage(`Release request #${reqId} marked ${decision}.`);
-      await loadAll();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Review action failed.');
-    } finally {
-      setBusy(false);
+  };
+
+  const handleConfirmResubmit = (rr: ReleaseRequestRow) => {
+    if (!resubmitReason || !resubmitFeedback.trim() || !resubmitRemarks.trim()) {
+      setError('Release reason, updated feedback, and remarks are required to resubmit.');
+      return;
     }
+    setConfirmError(null);
+    setPendingConfirm({
+      title: 'Resubmit Release Clarification',
+      summary: `Re-open release request for ${rr.agreement_id} (${rr.customer_name}) back into Management review queue?`,
+      details: [
+        { label: 'Agreement ID', value: rr.agreement_id },
+        { label: 'Updated Reason', value: resubmitReason },
+        { label: 'Updated Feedback', value: resubmitFeedback.trim() },
+      ],
+      confirmLabel: 'Resubmit Request',
+      confirmTone: 'primary',
+      showRemarks: true,
+      requireRemarks: true,
+      remarksLabel: 'Clarification Remarks',
+      initialRemarks: resubmitRemarks.trim(),
+      onExecute: async (finalRemarks) => {
+        await apiFetch(`/api/v1/releases/${rr.id}/resubmit`, {
+          method: 'POST',
+          body: JSON.stringify({
+            releaseReason: resubmitReason,
+            lastFeedback: resubmitFeedback.trim(),
+            remarks: finalRemarks,
+          }),
+        });
+        setResubmitId(null);
+        setMessage(`Clarification resubmitted for ${rr.agreement_id}. Status returned to PENDING.`);
+        await loadAll();
+      },
+    });
+  };
+
+  const openReviewConfirm = (
+    rr: ReleaseRequestRow,
+    decision: 'APPROVE' | 'REJECT' | 'CLARIFICATION_REQUESTED'
+  ) => {
+    const labelMap = {
+      APPROVE: 'Approve Release to Pool',
+      REJECT: 'Reject Release Request',
+      CLARIFICATION_REQUESTED: 'Return for Clarification',
+    };
+    const toneMap: Record<typeof decision, 'emerald' | 'danger' | 'amber'> = {
+      APPROVE: 'emerald',
+      REJECT: 'danger',
+      CLARIFICATION_REQUESTED: 'amber',
+    };
+    const summaryMap = {
+      APPROVE: `Approving releases ${rr.agreement_id} from ${rr.employee_name} and places it into the Ready-to-Assign Pool.`,
+      REJECT: `Rejecting returns ${rr.agreement_id} back to Active status under ${rr.employee_name}.`,
+      CLARIFICATION_REQUESTED: `Returning ${rr.agreement_id} to ${rr.employee_name} in Active status with a clarification request.`,
+    };
+
+    setConfirmError(null);
+    setPendingConfirm({
+      title: labelMap[decision],
+      summary: summaryMap[decision],
+      details: [
+        { label: 'Agreement ID', value: rr.agreement_id },
+        { label: 'Customer', value: rr.customer_name },
+        { label: 'Executive', value: rr.employee_name },
+        { label: 'POS', value: formatPaise(rr.principal_outstanding_paise) },
+      ],
+      confirmLabel: labelMap[decision],
+      confirmTone: toneMap[decision],
+      showRemarks: true,
+      requireRemarks: decision !== 'APPROVE',
+      remarksLabel: decision === 'CLARIFICATION_REQUESTED' ? 'Clarification Required' : 'Review Remarks',
+      initialRemarks: reviewRemarksMap[rr.id] || '',
+      onExecute: async (finalRemarks) => {
+        await apiFetch(`/api/v1/releases/${rr.id}/review`, {
+          method: 'POST',
+          body: JSON.stringify({
+            decision,
+            reviewRemarks: finalRemarks,
+          }),
+        });
+        setMessage(`Release request #${rr.id} marked ${decision}.`);
+        await loadAll();
+      },
+    });
   };
 
   const handleAddReason = async (e: React.FormEvent) => {
@@ -271,7 +420,50 @@ export const ReleaseAndPoolView: React.FC<ReleaseAndPoolViewProps> = ({
       return;
     }
     const targetClientId = selectedClientId || chosen[0].client_id || clients[0]?.id;
-    onSendToAllocation(selectedPoolIds, targetClientId);
+    const totalChosenPos = chosen.reduce((acc, c) => acc + c.principal_outstanding_paise, 0);
+
+    setConfirmError(null);
+    setPendingConfirm({
+      title: 'Send Pool Cases to Smart Allocation Engine',
+      summary:
+        'Selected Ready-to-Assign cases will be pre-loaded into the Smart Allocation Engine for algorithm selection, preview, and atomic commit.',
+      details: [
+        { label: 'Client', value: chosen[0].client_name },
+        { label: 'Selected Cases', value: `${chosen.length}` },
+        { label: 'Selected POS', value: formatPaise(totalChosenPos) },
+      ],
+      confirmLabel: 'Open Smart Allocation Engine',
+      confirmTone: 'primary',
+      showRemarks: false,
+      onExecute: async () => {
+        onSendToAllocation(selectedPoolIds, targetClientId);
+      },
+    });
+  };
+
+  const resetPoolFilters = () => {
+    setPoolCity('');
+    setPoolBucket('');
+    setPoolReason('');
+    setPoolPrevExecId('');
+    setPoolMinPos('');
+    setPoolMaxPos('');
+    setPoolDateFrom('');
+    setPoolDateTo('');
+  };
+
+  const executeConfirm = async (finalRemarks: string) => {
+    if (!pendingConfirm) return;
+    setBusy(true);
+    setConfirmError(null);
+    try {
+      await pendingConfirm.onExecute(finalRemarks);
+      setPendingConfirm(null);
+    } catch (err) {
+      setConfirmError(err instanceof Error ? err.message : 'Action failed.');
+    } finally {
+      setBusy(false);
+    }
   };
 
   const computeOwnershipDays = (assignedAt: string | null) => {
@@ -335,55 +527,121 @@ export const ReleaseAndPoolView: React.FC<ReleaseAndPoolViewProps> = ({
       {/* ==================== MANAGEMENT READY-TO-ASSIGN POOL ==================== */}
       {isMgmt && tab === 'pool' && (
         <div className="space-y-4">
-          <div className="bg-white border border-slate-200 rounded-lg p-4 grid grid-cols-1 sm:grid-cols-3 lg:grid-cols-4 gap-3 items-end">
-            <div>
-              <label className="block text-[11px] font-medium text-slate-500 mb-1">City</label>
-              <select
-                value={poolCity}
-                onChange={(e) => setPoolCity(e.target.value)}
-                className="w-full px-2.5 py-1.5 text-sm border border-slate-300 rounded-md bg-white"
-              >
-                <option value="">All Cities</option>
-                {poolFacets.cities.map((c) => (
-                  <option key={c} value={c}>
-                    {c}
-                  </option>
-                ))}
-              </select>
+          <div className="bg-white border border-slate-200 rounded-lg p-4 space-y-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 items-end">
+              <div>
+                <label className="block text-[11px] font-medium text-slate-500 mb-1">City</label>
+                <select
+                  value={poolCity}
+                  onChange={(e) => setPoolCity(e.target.value)}
+                  className="w-full px-2.5 py-1.5 text-sm border border-slate-300 rounded-md bg-white"
+                >
+                  <option value="">All Cities</option>
+                  {poolFacets.cities.map((c) => (
+                    <option key={c} value={c}>
+                      {c}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-[11px] font-medium text-slate-500 mb-1">Bucket</label>
+                <select
+                  value={poolBucket}
+                  onChange={(e) => setPoolBucket(e.target.value)}
+                  className="w-full px-2.5 py-1.5 text-sm border border-slate-300 rounded-md bg-white"
+                >
+                  <option value="">All Buckets</option>
+                  {poolFacets.buckets.map((b) => (
+                    <option key={b} value={b}>
+                      {b}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-[11px] font-medium text-slate-500 mb-1">Release Reason</label>
+                <select
+                  value={poolReason}
+                  onChange={(e) => setPoolReason(e.target.value)}
+                  className="w-full px-2.5 py-1.5 text-sm border border-slate-300 rounded-md bg-white"
+                >
+                  <option value="">All Reasons</option>
+                  {poolFacets.reasons.map((r) => (
+                    <option key={r} value={r}>
+                      {r}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-[11px] font-medium text-slate-500 mb-1">Previous Executive</label>
+                <select
+                  value={poolPrevExecId}
+                  onChange={(e) => setPoolPrevExecId(e.target.value)}
+                  className="w-full px-2.5 py-1.5 text-sm border border-slate-300 rounded-md bg-white"
+                >
+                  <option value="">All Previous Owners</option>
+                  {poolFacets.previousExecutives.map((ex) => (
+                    <option key={ex.id} value={ex.id}>
+                      {ex.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-medium text-slate-500 mb-1">Min POS (INR)</label>
+                <input
+                  type="number"
+                  value={poolMinPos}
+                  onChange={(e) => setPoolMinPos(e.target.value)}
+                  placeholder="0"
+                  className="w-full px-2.5 py-1.5 text-sm border border-slate-300 rounded-md font-mono"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-medium text-slate-500 mb-1">Max POS (INR)</label>
+                <input
+                  type="number"
+                  value={poolMaxPos}
+                  onChange={(e) => setPoolMaxPos(e.target.value)}
+                  placeholder="Any"
+                  className="w-full px-2.5 py-1.5 text-sm border border-slate-300 rounded-md font-mono"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-medium text-slate-500 mb-1">Released From</label>
+                <input
+                  type="date"
+                  value={poolDateFrom}
+                  onChange={(e) => setPoolDateFrom(e.target.value)}
+                  className="w-full px-2.5 py-1.5 text-sm border border-slate-300 rounded-md"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-medium text-slate-500 mb-1">Released To</label>
+                <input
+                  type="date"
+                  value={poolDateTo}
+                  onChange={(e) => setPoolDateTo(e.target.value)}
+                  className="w-full px-2.5 py-1.5 text-sm border border-slate-300 rounded-md"
+                />
+              </div>
             </div>
-            <div>
-              <label className="block text-[11px] font-medium text-slate-500 mb-1">Bucket</label>
-              <select
-                value={poolBucket}
-                onChange={(e) => setPoolBucket(e.target.value)}
-                className="w-full px-2.5 py-1.5 text-sm border border-slate-300 rounded-md bg-white"
+
+            <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+              <div>
+                Pool Totals: <strong className="font-mono tabular-nums text-slate-900">{formatNumber(poolRows.length)}</strong>{' '}
+                cases · <strong className="font-mono tabular-nums text-slate-900">{formatPaise(poolPosPaise)}</strong>
+              </div>
+              <button
+                type="button"
+                onClick={resetPoolFilters}
+                className="px-2.5 py-1 text-xs text-slate-700 border border-slate-300 hover:bg-slate-50 rounded cursor-pointer whitespace-nowrap"
               >
-                <option value="">All Buckets</option>
-                {poolFacets.buckets.map((b) => (
-                  <option key={b} value={b}>
-                    {b}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div>
-              <label className="block text-[11px] font-medium text-slate-500 mb-1">Release Reason</label>
-              <select
-                value={poolReason}
-                onChange={(e) => setPoolReason(e.target.value)}
-                className="w-full px-2.5 py-1.5 text-sm border border-slate-300 rounded-md bg-white"
-              >
-                <option value="">All Reasons</option>
-                {poolFacets.reasons.map((r) => (
-                  <option key={r} value={r}>
-                    {r}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div className="text-xs text-slate-600">
-              Pool Totals: <strong className="font-mono text-slate-900">{formatNumber(poolRows.length)}</strong>{' '}
-              cases · <strong className="font-mono text-slate-900">{formatPaise(poolPosPaise)}</strong>
+                Reset Pool Filters
+              </button>
             </div>
           </div>
 
@@ -394,7 +652,7 @@ export const ReleaseAndPoolView: React.FC<ReleaseAndPoolViewProps> = ({
               </div>
               <button
                 onClick={handleShuffleSelected}
-                className="px-3.5 py-1.5 bg-blue-700 hover:bg-blue-800 text-white text-xs font-medium rounded-md flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                className="px-3.5 py-1.5 bg-blue-700 hover:bg-blue-800 text-white text-xs font-medium rounded-md flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
               >
                 <GitBranch className="w-3.5 h-3.5" />
                 <span>Shuffle via Smart Allocation Engine</span>
@@ -474,13 +732,13 @@ export const ReleaseAndPoolView: React.FC<ReleaseAndPoolViewProps> = ({
                         </td>
                         <td className="px-3 py-2.5 text-xs">
                           <div className="font-medium text-slate-900">{r.previous_executive_name || '—'}</div>
-                          <div className="text-slate-500 font-mono">
+                          <div className="text-slate-500 font-mono tabular-nums">
                             {r.previous_assignment_date ? formatIstDateTime(r.previous_assignment_date) : '—'}
                           </div>
                         </td>
                         <td className="px-3 py-2.5 text-xs">
                           <div className="text-slate-800">{r.release_reason || 'Approved Release'}</div>
-                          <div className="text-slate-500 font-mono">
+                          <div className="text-slate-500 font-mono tabular-nums">
                             {r.release_approved_at ? formatIstDateTime(r.release_approved_at) : ''}
                           </div>
                         </td>
@@ -538,7 +796,7 @@ export const ReleaseAndPoolView: React.FC<ReleaseAndPoolViewProps> = ({
                             <span className="font-mono font-semibold text-blue-800">{c.agreement_id}</span>
                             <span className="text-slate-700 truncate">{c.customer_name}</span>
                           </div>
-                          <span className="font-mono text-slate-600 shrink-0">
+                          <span className="font-mono tabular-nums text-slate-600 shrink-0">
                             {formatPaise(c.principal_outstanding_paise)}
                           </span>
                         </label>
@@ -596,7 +854,7 @@ export const ReleaseAndPoolView: React.FC<ReleaseAndPoolViewProps> = ({
                 <button
                   type="submit"
                   disabled={busy}
-                  className="px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold rounded-lg flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                  className="px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold rounded-lg flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
                 >
                   <Send className="w-3.5 h-3.5" />
                   <span>{busy ? 'Submitting...' : 'Submit Release Request'}</span>
@@ -626,116 +884,197 @@ export const ReleaseAndPoolView: React.FC<ReleaseAndPoolViewProps> = ({
                 No release requests found matching the selected filter.
               </div>
             ) : (
-              requests.map((rr) => (
-                <div key={rr.id} className="bg-white border border-slate-200 rounded-lg p-4 space-y-3">
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-100 pb-2.5">
-                    <div className="flex items-center gap-2.5 flex-wrap">
-                      <span className="font-mono text-sm font-bold text-blue-800">{rr.agreement_id}</span>
-                      <span className="text-sm font-semibold text-slate-900">{rr.customer_name}</span>
-                      <span className="text-xs text-slate-500">
-                        {rr.client_name} · {rr.city || '—'} · {rr.bucket || '—'}
-                      </span>
-                    </div>
-                    <div className="text-xs font-semibold">
-                      <span
-                        className={
-                          rr.status === 'PENDING'
-                            ? 'text-amber-700'
-                            : rr.status === 'APPROVED'
-                              ? 'text-emerald-700'
-                              : 'text-red-700'
-                        }
-                      >
-                        {rr.status}
-                      </span>
-                      <span className="text-slate-400 ml-2 font-mono font-normal">
-                        {formatIstDateTime(rr.submitted_at)}
-                      </span>
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
-                    <div>
-                      <div className="text-slate-500">Requesting Executive</div>
-                      <div className="font-semibold text-slate-900 mt-0.5">{rr.employee_name}</div>
-                      <div className="text-slate-500">
-                        Tenure: {computeOwnershipDays(rr.active_assigned_at)}
+              requests.map((rr) => {
+                const isEditingClarification = resubmitId === rr.id;
+                return (
+                  <div key={rr.id} className="bg-white border border-slate-200 rounded-lg p-4 space-y-3">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-100 pb-2.5">
+                      <div className="flex items-center gap-2.5 flex-wrap">
+                        <span className="font-mono text-sm font-bold text-blue-800">{rr.agreement_id}</span>
+                        <span className="text-sm font-semibold text-slate-900">{rr.customer_name}</span>
+                        <span className="text-xs text-slate-500">
+                          {rr.client_name} · {rr.city || '—'} · {rr.bucket || '—'}
+                        </span>
                       </div>
-                    </div>
-                    <div>
-                      <div className="text-slate-500">POS &amp; Payments</div>
-                      <div className="font-mono font-semibold text-slate-900 mt-0.5">
-                        {formatPaise(rr.principal_outstanding_paise)}
-                      </div>
-                      <div className="text-slate-500 font-mono">
-                        {rr.payment_count} tx · Paid {formatPaise(rr.paid_amount_paise)}
-                      </div>
-                    </div>
-                    <div>
-                      <div className="text-slate-500">Release Reason</div>
-                      <div className="font-semibold text-slate-900 mt-0.5">{rr.release_reason}</div>
-                      <div className="text-slate-500">
-                        Last Contact: {rr.last_contact_at ? formatIstDateTime(rr.last_contact_at) : 'None'}
-                      </div>
-                    </div>
-                    <div>
-                      <div className="text-slate-500">Last Feedback</div>
-                      <div className="text-slate-800 mt-0.5">{rr.last_feedback}</div>
-                    </div>
-                  </div>
-
-                  <div className="text-xs text-slate-700 bg-slate-50 border border-slate-200 rounded-md p-2.5">
-                    <span className="font-semibold text-slate-800">Executive Remarks:</span> {rr.remarks}
-                  </div>
-
-                  {rr.review_remarks && (
-                    <div className="text-xs text-slate-700">
-                      <span className="font-semibold">Management Review ({rr.reviewed_by_name}):</span>{' '}
-                      {rr.review_remarks}
-                    </div>
-                  )}
-
-                  {isMgmt && rr.status === 'PENDING' && (
-                    <div className="pt-2 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center gap-2">
-                      <input
-                        type="text"
-                        value={reviewRemarksMap[rr.id] || ''}
-                        onChange={(e) =>
-                          setReviewRemarksMap((prev) => ({ ...prev, [rr.id]: e.target.value }))
-                        }
-                        placeholder="Optional review remarks or clarification note..."
-                        className="flex-1 px-3 py-1.5 text-xs border border-slate-300 rounded-md"
-                      />
-                      <div className="flex items-center gap-2 shrink-0">
-                        <button
-                          onClick={() => handleReview(rr.id, 'APPROVE')}
-                          disabled={busy}
-                          className="px-3 py-1.5 bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-medium rounded-md flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                      <div className="text-xs font-semibold">
+                        <span
+                          className={
+                            rr.status === 'PENDING'
+                              ? 'text-amber-700'
+                              : rr.status === 'APPROVED'
+                                ? 'text-emerald-700'
+                                : rr.status === 'CLARIFICATION_REQUESTED'
+                                  ? 'text-amber-800'
+                                  : 'text-red-700'
+                          }
                         >
-                          <CheckCircle2 className="w-3.5 h-3.5" />
-                          <span>Approve</span>
-                        </button>
-                        <button
-                          onClick={() => handleReview(rr.id, 'CLARIFICATION_REQUESTED')}
-                          disabled={busy}
-                          className="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white text-xs font-medium rounded-md flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                        >
-                          <MessageSquareWarning className="w-3.5 h-3.5" />
-                          <span>Clarify</span>
-                        </button>
-                        <button
-                          onClick={() => handleReview(rr.id, 'REJECT')}
-                          disabled={busy}
-                          className="px-3 py-1.5 bg-red-700 hover:bg-red-800 text-white text-xs font-medium rounded-md flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                        >
-                          <XCircle className="w-3.5 h-3.5" />
-                          <span>Reject</span>
-                        </button>
+                          {rr.status}
+                        </span>
+                        <span className="text-slate-400 ml-2 font-mono font-normal tabular-nums">
+                          {formatIstDateTime(rr.submitted_at)}
+                        </span>
                       </div>
                     </div>
-                  )}
-                </div>
-              ))
+
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                      <div>
+                        <div className="text-slate-500">Requesting Executive</div>
+                        <div className="font-semibold text-slate-900 mt-0.5">{rr.employee_name}</div>
+                        <div className="text-slate-500">
+                          Tenure: {computeOwnershipDays(rr.active_assigned_at)}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-slate-500">POS &amp; Payments</div>
+                        <div className="font-mono tabular-nums font-semibold text-slate-900 mt-0.5">
+                          {formatPaise(rr.principal_outstanding_paise)}
+                        </div>
+                        <div className="text-slate-500 font-mono tabular-nums">
+                          {rr.payment_count} tx · Paid {formatPaise(rr.paid_amount_paise)}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-slate-500">Release Reason</div>
+                        <div className="font-semibold text-slate-900 mt-0.5">{rr.release_reason}</div>
+                        <div className="text-slate-500">
+                          Last Contact: {rr.last_contact_at ? formatIstDateTime(rr.last_contact_at) : 'None'}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-slate-500">Last Feedback</div>
+                        <div className="text-slate-800 mt-0.5">{rr.last_feedback}</div>
+                      </div>
+                    </div>
+
+                    <div className="text-xs text-slate-700 bg-slate-50 border border-slate-200 rounded-md p-2.5">
+                      <span className="font-semibold text-slate-800">Executive Remarks:</span> {rr.remarks}
+                    </div>
+
+                    {rr.review_remarks && (
+                      <div className="text-xs text-amber-900 bg-amber-50 border border-amber-200 rounded-md p-2.5">
+                        <span className="font-semibold">Management Review ({rr.reviewed_by_name}):</span>{' '}
+                        {rr.review_remarks}
+                      </div>
+                    )}
+
+                    {/* Employee Resubmit Clarification Action & Inline Form */}
+                    {!isMgmt && rr.status === 'CLARIFICATION_REQUESTED' && (
+                      <div className="pt-2 border-t border-slate-100 space-y-3">
+                        {!isEditingClarification ? (
+                          <div className="flex justify-end">
+                            <button
+                              type="button"
+                              onClick={() => openResubmitEditor(rr)}
+                              className="px-3 py-1.5 bg-blue-700 hover:bg-blue-800 text-white text-xs font-medium rounded-md flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+                            >
+                              <RotateCcw className="w-3.5 h-3.5" />
+                              <span>Resubmit Clarification</span>
+                            </button>
+                          </div>
+                        ) : (
+                          <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 space-y-3">
+                            <div className="text-xs font-semibold text-slate-800">
+                              Update Release Details &amp; Resubmit to Management
+                            </div>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                              <div>
+                                <label className="block text-slate-600 mb-1">Release Reason *</label>
+                                <select
+                                  value={resubmitReason}
+                                  onChange={(e) => setResubmitReason(e.target.value)}
+                                  className="w-full px-2.5 py-1.5 border border-slate-300 rounded-md bg-white"
+                                >
+                                  {reasons.map((r) => (
+                                    <option key={r} value={r}>
+                                      {r}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                              <div>
+                                <label className="block text-slate-600 mb-1">Updated Feedback *</label>
+                                <input
+                                  type="text"
+                                  value={resubmitFeedback}
+                                  onChange={(e) => setResubmitFeedback(e.target.value)}
+                                  className="w-full px-2.5 py-1.5 border border-slate-300 rounded-md bg-white"
+                                />
+                              </div>
+                              <div className="sm:col-span-2">
+                                <label className="block text-slate-600 mb-1">Clarification Remarks *</label>
+                                <textarea
+                                  rows={2}
+                                  value={resubmitRemarks}
+                                  onChange={(e) => setResubmitRemarks(e.target.value)}
+                                  className="w-full px-2.5 py-1.5 border border-slate-300 rounded-md bg-white"
+                                />
+                              </div>
+                            </div>
+                            <div className="flex justify-end gap-2">
+                              <button
+                                type="button"
+                                onClick={() => setResubmitId(null)}
+                                className="px-3 py-1.5 text-xs text-slate-600 border border-slate-300 bg-white rounded-md cursor-pointer"
+                              >
+                                Cancel
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => handleConfirmResubmit(rr)}
+                                className="px-3.5 py-1.5 bg-blue-700 hover:bg-blue-800 text-white text-xs font-medium rounded-md flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+                              >
+                                <Send className="w-3.5 h-3.5" />
+                                <span>Resubmit Clarification</span>
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {isMgmt && rr.status === 'PENDING' && (
+                      <div className="pt-2 border-t border-slate-100 flex flex-col sm:flex-row sm:items-center gap-2">
+                        <input
+                          type="text"
+                          value={reviewRemarksMap[rr.id] || ''}
+                          onChange={(e) =>
+                            setReviewRemarksMap((prev) => ({ ...prev, [rr.id]: e.target.value }))
+                          }
+                          placeholder="Optional review remarks or clarification note..."
+                          className="flex-1 px-3 py-1.5 text-xs border border-slate-300 rounded-md"
+                        />
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            onClick={() => openReviewConfirm(rr, 'APPROVE')}
+                            disabled={busy}
+                            className="px-3 py-1.5 bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-medium rounded-md flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
+                          >
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                            <span>Approve</span>
+                          </button>
+                          <button
+                            onClick={() => openReviewConfirm(rr, 'CLARIFICATION_REQUESTED')}
+                            disabled={busy}
+                            className="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white text-xs font-medium rounded-md flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
+                          >
+                            <MessageSquareWarning className="w-3.5 h-3.5" />
+                            <span>Clarify</span>
+                          </button>
+                          <button
+                            onClick={() => openReviewConfirm(rr, 'REJECT')}
+                            disabled={busy}
+                            className="px-3 py-1.5 bg-red-700 hover:bg-red-800 text-white text-xs font-medium rounded-md flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
+                          >
+                            <XCircle className="w-3.5 h-3.5" />
+                            <span>Reject</span>
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })
             )}
           </div>
         </div>
@@ -756,7 +1095,7 @@ export const ReleaseAndPoolView: React.FC<ReleaseAndPoolViewProps> = ({
             <button
               type="submit"
               disabled={busy}
-              className="px-3.5 py-1.5 bg-blue-700 hover:bg-blue-800 text-white text-xs font-medium rounded-md flex items-center gap-1 cursor-pointer whitespace-nowrap"
+              className="px-3.5 py-1.5 bg-blue-700 hover:bg-blue-800 text-white text-xs font-medium rounded-md flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
             >
               <Plus className="w-3.5 h-3.5" />
               <span>Add Reason</span>
@@ -780,6 +1119,28 @@ export const ReleaseAndPoolView: React.FC<ReleaseAndPoolViewProps> = ({
           </ul>
         </div>
       )}
+
+      <ConfirmActionModal
+        open={Boolean(pendingConfirm)}
+        title={pendingConfirm?.title || ''}
+        summary={pendingConfirm?.summary || ''}
+        details={pendingConfirm?.details || []}
+        confirmLabel={pendingConfirm?.confirmLabel}
+        confirmTone={pendingConfirm?.confirmTone || 'primary'}
+        showRemarks={pendingConfirm?.showRemarks ?? false}
+        requireRemarks={pendingConfirm?.requireRemarks ?? false}
+        remarksLabel={pendingConfirm?.remarksLabel}
+        initialRemarks={pendingConfirm?.initialRemarks || ''}
+        busy={busy}
+        error={confirmError}
+        onConfirm={executeConfirm}
+        onCancel={() => {
+          if (!busy) {
+            setPendingConfirm(null);
+            setConfirmError(null);
+          }
+        }}
+      />
     </div>
   );
 };

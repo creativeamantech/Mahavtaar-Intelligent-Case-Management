@@ -212,10 +212,79 @@ transfersRouter.post('/:id/respond', (req: AuthedRequest, res) => {
   }
 });
 
+// Requester (or Management) cancels an uncompleted transfer request
+transfersRouter.post('/:id/cancel', (req: AuthedRequest, res) => {
+  const transferId = Number(req.params.id);
+  const user = req.user!;
+
+  try {
+    withTransaction(() => {
+      const tr = db
+        .prepare('SELECT * FROM case_transfer_requests WHERE id = ? AND organization_id = ?')
+        .get(transferId, user.organization_id) as Record<string, unknown> | undefined;
+      if (!tr) throw new Error('Transfer request not found.');
+      if (user.role_code !== 'MANAGEMENT' && Number(tr.requesting_employee_id) !== user.id) {
+        throw new Error('Only the requesting executive or Management can cancel this transfer request.');
+      }
+      if (!['PENDING_ACCEPTANCE', 'ACCEPTED'].includes(String(tr.status))) {
+        throw new Error(`Transfer request is "${tr.status}" and cannot be cancelled.`);
+      }
+
+      db.prepare("UPDATE case_transfer_requests SET status = 'CANCELLED' WHERE id = ?").run(transferId);
+
+      auditFromReq(req, {
+        clientId: Number(tr.client_id),
+        action: 'TRANSFER_CANCELLED',
+        entityType: 'case_transfer_request',
+        entityId: transferId,
+      });
+    });
+
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to cancel transfer.' });
+  }
+});
+
+function verifyExecutiveCapacityForTransfer(
+  orgId: number,
+  targetUserId: number,
+  addedCount: number,
+  addedPosPaise: number,
+  overrideCapacity: boolean
+): void {
+  if (overrideCapacity) return;
+  const cap = db
+    .prepare('SELECT max_active_cases, max_active_pos_paise FROM executive_capacity_settings WHERE user_id = ?')
+    .get(targetUserId) as { max_active_cases: number; max_active_pos_paise: number } | undefined;
+  const maxCases = cap?.max_active_cases ?? 250;
+  const maxPos = cap?.max_active_pos_paise ?? 2500000000;
+
+  const cur = db
+    .prepare(
+      `SELECT COUNT(*) AS cnt, COALESCE(SUM(principal_outstanding_paise), 0) AS pos
+       FROM cases
+       WHERE organization_id = ? AND current_owner_id = ? AND case_status IN ('Active', 'Release Requested')`
+    )
+    .get(orgId, targetUserId) as { cnt: number; pos: number };
+
+  if (cur.cnt + addedCount > maxCases) {
+    throw new Error(
+      `Target executive case capacity exceeded (${cur.cnt} + ${addedCount} > ${maxCases}). Enable capacity override if authorized.`
+    );
+  }
+  if (cur.pos + addedPosPaise > maxPos) {
+    throw new Error(
+      `Target executive POS capacity exceeded. Enable capacity override if authorized.`
+    );
+  }
+}
+
 // Management approves an accepted transfer (or rejects it) and atomically switches ownership
 transfersRouter.post('/:id/approve', requireRole('MANAGEMENT'), (req: AuthedRequest, res) => {
   const transferId = Number(req.params.id);
   const decision = String(req.body?.decision || 'APPROVE').toUpperCase();
+  const overrideCapacity = Boolean(req.body?.overrideCapacity);
   const orgId = req.user!.organization_id;
   const now = nowUtcIso();
 
@@ -248,7 +317,9 @@ transfersRouter.post('/:id/approve', requireRole('MANAGEMENT'), (req: AuthedRequ
 
       const newOwnerId = Number(tr.receiving_employee_id);
       const clientId = Number(tr.client_id);
+      let addedPos = 0;
 
+      const caseRecords: Array<Record<string, unknown>> = [];
       for (const item of items) {
         const c = db
           .prepare('SELECT * FROM cases WHERE id = ? AND organization_id = ?')
@@ -256,11 +327,18 @@ transfersRouter.post('/:id/approve', requireRole('MANAGEMENT'), (req: AuthedRequ
         if (!c || c.case_status !== 'Active') {
           throw new Error(`Case #${item.case_id} is no longer Active; atomic transfer aborted.`);
         }
+        addedPos += Number(c.principal_outstanding_paise || 0);
+        caseRecords.push(c);
+      }
 
+      verifyExecutiveCapacityForTransfer(orgId, newOwnerId, caseRecords.length, addedPos, overrideCapacity);
+
+      for (const c of caseRecords) {
+        const caseId = Number(c.id);
         db.prepare(
           `UPDATE case_ownership_history SET released_at = ?, release_reference = ?
            WHERE case_id = ? AND released_at IS NULL`
-        ).run(now, String(tr.batch_ref), item.case_id);
+        ).run(now, String(tr.batch_ref), caseId);
 
         db.prepare(
           `INSERT INTO case_ownership_history (
@@ -270,7 +348,7 @@ transfersRouter.post('/:id/approve', requireRole('MANAGEMENT'), (req: AuthedRequ
         ).run(
           orgId,
           clientId,
-          item.case_id,
+          caseId,
           newOwnerId,
           now,
           req.user!.id,
@@ -280,7 +358,7 @@ transfersRouter.post('/:id/approve', requireRole('MANAGEMENT'), (req: AuthedRequ
 
         db.prepare(
           `UPDATE cases SET current_owner_id = ?, version = version + 1, updated_at = ? WHERE id = ?`
-        ).run(newOwnerId, now, item.case_id);
+        ).run(newOwnerId, now, caseId);
       }
 
       db.prepare(
@@ -294,7 +372,7 @@ transfersRouter.post('/:id/approve', requireRole('MANAGEMENT'), (req: AuthedRequ
         action: 'TRANSFER_COMPLETED',
         entityType: 'case_transfer_request',
         entityId: transferId,
-        after: { newOwnerId, caseCount: items.length },
+        after: { newOwnerId, caseCount: items.length, overrideCapacity },
       });
     });
 
@@ -311,6 +389,7 @@ transfersRouter.post('/direct-reassign', requireRole('MANAGEMENT'), (req: Authed
     : [];
   const receivingEmployeeId = Number(req.body?.receivingEmployeeId);
   const reason = String(req.body?.reason || 'Management Direct Reassignment').trim();
+  const overrideCapacity = Boolean(req.body?.overrideCapacity);
 
   if (caseIds.length === 0 || !receivingEmployeeId) {
     res.status(400).json({ error: 'Select cases and target executive.' });
@@ -331,13 +410,23 @@ transfersRouter.post('/direct-reassign', requireRole('MANAGEMENT'), (req: Authed
         throw new Error('Target executive is invalid or inactive.');
       }
 
-      const ref = `MGT-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+      let addedCount = 0;
+      let addedPos = 0;
+      const caseList: Array<Record<string, unknown>> = [];
+
       for (const cid of caseIds) {
         const c = db
           .prepare('SELECT * FROM cases WHERE id = ? AND organization_id = ?')
           .get(cid, orgId) as Record<string, unknown> | undefined;
         if (!c) throw new Error(`Case #${cid} not found.`);
-        if (c.settlement_status === 'Settled' || Number(c.is_locked) === 1 || c.case_status === 'Release Requested') {
+        if (
+          c.settlement_status === 'FULLY_SETTLED' ||
+          c.case_status === 'Closed Settled' ||
+          c.case_status === 'Rollback Assigned' ||
+          c.case_status === 'Rollback Closed' ||
+          Number(c.is_locked) === 1 ||
+          c.case_status === 'Release Requested'
+        ) {
           throw new Error(`Case ${c.agreement_id} is "${c.case_status}" and locked against reassignment.`);
         }
 
@@ -349,6 +438,19 @@ transfersRouter.post('/direct-reassign', requireRole('MANAGEMENT'), (req: Authed
           throw new Error(`${target.name} is not authorized for client of ${c.agreement_id}.`);
         }
 
+        if (Number(c.current_owner_id) !== receivingEmployeeId) {
+          addedCount += 1;
+          addedPos += Number(c.principal_outstanding_paise || 0);
+        }
+        caseList.push(c);
+      }
+
+      verifyExecutiveCapacityForTransfer(orgId, receivingEmployeeId, addedCount, addedPos, overrideCapacity);
+
+      const ref = `MGT-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+      for (const c of caseList) {
+        const cid = Number(c.id);
+        const clientId = Number(c.client_id);
         if (c.current_owner_id !== null) {
           db.prepare(
             `UPDATE case_ownership_history SET released_at = ?, release_reference = ?
@@ -367,12 +469,20 @@ transfersRouter.post('/direct-reassign', requireRole('MANAGEMENT'), (req: Authed
           `UPDATE cases SET current_owner_id = ?, case_status = 'Active', version = version + 1, updated_at = ?
            WHERE id = ?`
         ).run(receivingEmployeeId, now, cid);
+
+        if (c.case_status !== 'Active') {
+          db.prepare(
+            `INSERT INTO case_status_history (organization_id, client_id, case_id, old_status, new_status, changed_by, reason, created_at)
+             VALUES (?, ?, ?, ?, 'Active', ?, ?, ?)`
+          ).run(orgId, clientId, cid, String(c.case_status), req.user!.id, reason, now);
+        }
       }
 
       auditFromReq(req, {
+        clientId: caseList[0] ? Number(caseList[0].client_id) : null,
         action: 'MANAGEMENT_DIRECT_REASSIGN',
         entityType: 'case',
-        after: { receivingEmployeeId, caseIds, reason },
+        after: { receivingEmployeeId, caseIds, reason, overrideCapacity },
       });
     });
 

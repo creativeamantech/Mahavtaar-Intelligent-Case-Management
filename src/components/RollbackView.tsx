@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { RotateCcw, CheckCircle2, RefreshCw } from 'lucide-react';
 import { apiFetch } from '../lib/api';
 import { formatIstDateTime, formatPaise } from '../lib/format';
+import { ConfirmActionModal, type ConfirmActionDetail } from './ConfirmActionModal';
 import type { AuthUser } from '../types';
 
 interface RollbackViewProps {
@@ -25,6 +26,9 @@ interface RollbackRow {
   closed_at: string | null;
   original_paid_amount_paise: number;
   original_payment_types: string | null;
+  reversed_amount_paise?: number;
+  settlement_discrepancy_flag?: number;
+  settlement_status?: string;
 }
 
 interface EligibleCase {
@@ -38,6 +42,19 @@ interface EligibleCase {
   original_owner_name: string | null;
 }
 
+interface PendingConfirm {
+  title: string;
+  summary: string;
+  details: ConfirmActionDetail[];
+  confirmLabel: string;
+  confirmTone: 'primary' | 'danger' | 'amber' | 'emerald';
+  showRemarks: boolean;
+  requireRemarks?: boolean;
+  remarksLabel?: string;
+  initialRemarks?: string;
+  onExecute: (remarks: string) => Promise<void>;
+}
+
 export const RollbackView: React.FC<RollbackViewProps> = ({ user, selectedClientId }) => {
   const isMgmt = user.role_code === 'MANAGEMENT';
   const [rollbacks, setRollbacks] = useState<RollbackRow[]>([]);
@@ -47,6 +64,9 @@ export const RollbackView: React.FC<RollbackViewProps> = ({ user, selectedClient
   const [caseId, setCaseId] = useState('');
   const [execId, setExecId] = useState('');
   const [remarks, setRemarks] = useState('');
+
+  const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(null);
+  const [confirmError, setConfirmError] = useState<string | null>(null);
 
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -80,45 +100,89 @@ export const RollbackView: React.FC<RollbackViewProps> = ({ user, selectedClient
     loadData();
   }, [selectedClientId, isMgmt]);
 
-  const handleAssignRollback = async (e: React.FormEvent) => {
+  const handleAssignRollback = (e: React.FormEvent) => {
     e.preventDefault();
     if (!caseId || !execId || !remarks.trim()) return;
-    setBusy(true);
-    setError(null);
-    setMessage(null);
-    try {
-      await apiFetch('/api/v1/rollback/assign', {
-        method: 'POST',
-        body: JSON.stringify({
-          caseId: Number(caseId),
-          rollbackExecutiveId: Number(execId),
-          remarks: remarks.trim(),
-        }),
-      });
-      setCaseId('');
-      setExecId('');
-      setRemarks('');
-      setMessage('Rollback case assigned cleanly. Original DAC collection credit remains untouched.');
-      await loadData();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Rollback assignment failed.');
-    } finally {
-      setBusy(false);
-    }
+    const selectedCase = eligibleCases.find((c) => String(c.id) === String(caseId));
+    const selectedExec = executives.find((ex) => String(ex.id) === String(execId));
+
+    setConfirmError(null);
+    setPendingConfirm({
+      title: 'Confirm Rollback Workflow Assignment',
+      summary:
+        'Assigns this settled ("Closed Settled (FULLY_SETTLED)") case to the selected executive for isolated rollback follow-up without modifying original DAC credit or closed ownership history.',
+      details: [
+        { label: 'Agreement ID', value: selectedCase?.agreement_id || `#${caseId}` },
+        { label: 'Customer', value: selectedCase?.customer_name || '—' },
+        { label: 'Rollback Executive', value: selectedExec?.name || `#${execId}` },
+        {
+          label: 'Original POS',
+          value: selectedCase ? formatPaise(selectedCase.principal_outstanding_paise) : '—',
+        },
+      ],
+      confirmLabel: 'Assign Rollback Workflow',
+      confirmTone: 'primary',
+      showRemarks: true,
+      requireRemarks: true,
+      remarksLabel: 'Rollback Remarks',
+      initialRemarks: remarks.trim(),
+      onExecute: async (finalRemarks) => {
+        await apiFetch('/api/v1/rollback/assign', {
+          method: 'POST',
+          body: JSON.stringify({
+            caseId: Number(caseId),
+            rollbackExecutiveId: Number(execId),
+            remarks: finalRemarks,
+          }),
+        });
+        setCaseId('');
+        setExecId('');
+        setRemarks('');
+        setMessage('Rollback case assigned cleanly. Original DAC collection credit remains untouched.');
+        await loadData();
+      },
+    });
   };
 
-  const handleCloseRollback = async (rbId: number) => {
+  const openCloseRollbackConfirm = (rb: RollbackRow) => {
+    setConfirmError(null);
+    setPendingConfirm({
+      title: 'Confirm Close Rollback Workflow',
+      summary: `Mark rollback workflow for ${rb.agreement_id} (${rb.customer_name}) as CLOSED?`,
+      details: [
+        { label: 'Agreement ID', value: rb.agreement_id },
+        { label: 'Rollback Executive', value: rb.rollback_owner_name || '—' },
+        { label: 'Original Owner', value: rb.original_owner_name || '—' },
+        { label: 'Original Paid', value: formatPaise(rb.original_paid_amount_paise) },
+      ],
+      confirmLabel: 'Close Rollback',
+      confirmTone: 'emerald',
+      showRemarks: true,
+      requireRemarks: false,
+      remarksLabel: 'Closure Note',
+      initialRemarks: 'Rollback workflow closed by Management',
+      onExecute: async (finalRemarks) => {
+        await apiFetch(`/api/v1/rollback/${rb.id}/close`, {
+          method: 'POST',
+          body: JSON.stringify({
+            remarks: finalRemarks || 'Rollback workflow closed by Management',
+          }),
+        });
+        setMessage(`Rollback #${rb.id} marked CLOSED.`);
+        await loadData();
+      },
+    });
+  };
+
+  const executeConfirm = async (finalRemarks: string) => {
+    if (!pendingConfirm) return;
     setBusy(true);
-    setError(null);
+    setConfirmError(null);
     try {
-      await apiFetch(`/api/v1/rollback/${rbId}/close`, {
-        method: 'POST',
-        body: JSON.stringify({ remarks: 'Rollback workflow closed by Management' }),
-      });
-      setMessage(`Rollback #${rbId} marked CLOSED.`);
-      await loadData();
+      await pendingConfirm.onExecute(finalRemarks);
+      setPendingConfirm(null);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to close rollback.');
+      setConfirmError(err instanceof Error ? err.message : 'Rollback action failed.');
     } finally {
       setBusy(false);
     }
@@ -141,7 +205,7 @@ export const RollbackView: React.FC<RollbackViewProps> = ({ user, selectedClient
             <div>
               <h2 className="text-sm font-semibold text-slate-900">Assign Settled Case for Rollback</h2>
               <p className="text-xs text-slate-500 mt-0.5">
-                Only explicitly settled ("Already Paid") cases can enter Rollback. Original DAC credit and historical ownership remain intact.
+                Only explicitly settled (&quot;Closed Settled / FULLY_SETTLED&quot;) cases can enter Rollback. Original DAC credit and historical ownership remain intact.
               </p>
             </div>
             <button
@@ -157,7 +221,7 @@ export const RollbackView: React.FC<RollbackViewProps> = ({ user, selectedClient
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
             <div>
               <label className="block text-xs font-medium text-slate-600 mb-1">
-                Settled Case ("Already Paid") *
+                Settled Case (&quot;Closed Settled&quot;) *
               </label>
               <select
                 required
@@ -208,7 +272,7 @@ export const RollbackView: React.FC<RollbackViewProps> = ({ user, selectedClient
             <button
               type="submit"
               disabled={busy}
-              className="px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold rounded-lg flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+              className="px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold rounded-lg flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
             >
               <RotateCcw className="w-3.5 h-3.5" />
               <span>{busy ? 'Assigning...' : 'Assign Rollback Workflow'}</span>
@@ -264,11 +328,16 @@ export const RollbackView: React.FC<RollbackViewProps> = ({ user, selectedClient
                     <td className="px-3 py-2.5 text-xs font-medium text-slate-900">
                       {rb.original_owner_name || '—'}
                     </td>
-                    <td className="px-3 py-2.5 text-right font-mono text-xs">
+                    <td className="px-3 py-2.5 text-right font-mono tabular-nums text-xs">
                       <div className="font-semibold text-emerald-700">
                         {formatPaise(rb.original_paid_amount_paise)}
                       </div>
                       <div className="text-slate-500">{rb.original_payment_types || '—'}</div>
+                      {(rb.reversed_amount_paise ?? 0) > 0 && (
+                        <div className="text-red-700 font-semibold">
+                          Reversed {formatPaise(rb.reversed_amount_paise ?? 0)}
+                        </div>
+                      )}
                     </td>
                     <td className="px-3 py-2.5 text-xs">
                       <div className="font-semibold text-slate-900">{rb.rollback_owner_name || '—'}</div>
@@ -280,8 +349,13 @@ export const RollbackView: React.FC<RollbackViewProps> = ({ user, selectedClient
                       >
                         {rb.rollback_status}
                       </span>
+                      {rb.settlement_discrepancy_flag === 1 && (
+                        <div className="text-[10px] text-red-700 font-semibold">
+                          DISCREPANCY ({rb.settlement_status || 'REVIEW'})
+                        </div>
+                      )}
                     </td>
-                    <td className="px-3 py-2.5 font-mono text-xs text-slate-600">
+                    <td className="px-3 py-2.5 font-mono tabular-nums text-xs text-slate-600">
                       <div>{rb.assigned_at ? formatIstDateTime(rb.assigned_at) : '—'}</div>
                       {rb.closed_at && <div className="text-slate-400">Closed {formatIstDateTime(rb.closed_at)}</div>}
                     </td>
@@ -289,9 +363,9 @@ export const RollbackView: React.FC<RollbackViewProps> = ({ user, selectedClient
                       <td className="px-3 py-2.5 text-right">
                         {rb.rollback_status !== 'CLOSED' && (
                           <button
-                            onClick={() => handleCloseRollback(rb.id)}
+                            onClick={() => openCloseRollbackConfirm(rb)}
                             disabled={busy}
-                            className="px-2.5 py-1 bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-medium rounded flex items-center gap-1 ml-auto cursor-pointer whitespace-nowrap"
+                            className="px-2.5 py-1 bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-medium rounded flex items-center gap-1 ml-auto cursor-pointer whitespace-nowrap shrink-0"
                           >
                             <CheckCircle2 className="w-3.5 h-3.5" />
                             <span>Close Rollback</span>
@@ -306,6 +380,28 @@ export const RollbackView: React.FC<RollbackViewProps> = ({ user, selectedClient
           </table>
         </div>
       </div>
+
+      <ConfirmActionModal
+        open={Boolean(pendingConfirm)}
+        title={pendingConfirm?.title || ''}
+        summary={pendingConfirm?.summary || ''}
+        details={pendingConfirm?.details || []}
+        confirmLabel={pendingConfirm?.confirmLabel}
+        confirmTone={pendingConfirm?.confirmTone || 'primary'}
+        showRemarks={pendingConfirm?.showRemarks ?? false}
+        requireRemarks={pendingConfirm?.requireRemarks ?? false}
+        remarksLabel={pendingConfirm?.remarksLabel}
+        initialRemarks={pendingConfirm?.initialRemarks || ''}
+        busy={busy}
+        error={confirmError}
+        onConfirm={executeConfirm}
+        onCancel={() => {
+          if (!busy) {
+            setPendingConfirm(null);
+            setConfirmError(null);
+          }
+        }}
+      />
     </div>
   );
 };

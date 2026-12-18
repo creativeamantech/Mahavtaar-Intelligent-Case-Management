@@ -23,7 +23,7 @@ function makeCases(count: number): CandidateCase[] {
     current_owner_id: null,
     current_owner_name: null,
     case_status: 'Unassigned',
-    settlement_status: 'Unsettled',
+    settlement_status: 'UNPAID',
     is_locked: 0,
     version: 1,
   }));
@@ -183,8 +183,8 @@ test('Lower/Middle/Upper, POS Balanced, Random Shuffle seed reproducibility, Buc
 
 test('Excludes settled, locked, and release-requested cases', () => {
   const cases = makeCases(4);
-  cases[0].case_status = 'Already Paid';
-  cases[0].settlement_status = 'Settled';
+  cases[0].case_status = 'Closed Settled';
+  cases[0].settlement_status = 'FULLY_SETTLED';
   cases[1].case_status = 'Release Requested';
   cases[2].is_locked = 1;
 

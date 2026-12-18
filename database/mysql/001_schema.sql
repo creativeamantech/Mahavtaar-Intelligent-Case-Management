@@ -100,6 +100,8 @@ CREATE TABLE IF NOT EXISTS audit_logs (
   after_json JSON NULL,
   ip_address VARCHAR(64) NULL,
   request_ref VARCHAR(80) NULL,
+  prev_hash CHAR(64) NULL,
+  entry_hash CHAR(64) NULL,
   created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
   KEY idx_audit_org_created (organization_id, created_at),
   KEY idx_audit_entity (entity_type, entity_id)
@@ -124,13 +126,14 @@ CREATE TABLE IF NOT EXISTS cases (
     'Active',
     'Release Requested',
     'Ready to Assign',
-    'Already Paid',
+    'Closed Settled',
     'Rollback Assigned',
     'Rollback Closed',
     'Restricted / Under Review'
   ) NOT NULL DEFAULT 'Unassigned',
-  settlement_status ENUM('Unsettled', 'Partial Payment', 'Pending Settlement Review', 'Settled') NOT NULL DEFAULT 'Unsettled',
+  settlement_status ENUM('UNPAID', 'PARTIALLY_PAID', 'PENDING_SETTLEMENT_REVIEW', 'FULLY_SETTLED') NOT NULL DEFAULT 'UNPAID',
   is_locked TINYINT(1) NOT NULL DEFAULT 0,
+  settlement_discrepancy_flag TINYINT(1) NOT NULL DEFAULT 0,
   case_age_days INT NOT NULL DEFAULT 0,
   version INT UNSIGNED NOT NULL DEFAULT 1,
   last_feedback TEXT NULL,
@@ -158,6 +161,7 @@ CREATE TABLE IF NOT EXISTS case_attributes_history (
   import_batch_id BIGINT UNSIGNED NULL,
   created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
   KEY idx_attr_hist_case (case_id, effective_from),
+  KEY idx_attr_hist_lookup (case_id, attribute_name, effective_from, id),
   CONSTRAINT fk_attr_case FOREIGN KEY (case_id) REFERENCES cases(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
@@ -225,12 +229,14 @@ CREATE TABLE IF NOT EXISTS case_ownership_history (
   owner_id BIGINT UNSIGNED NOT NULL,
   assigned_at DATETIME(3) NOT NULL,
   released_at DATETIME(3) NULL,
+  active_period_guard TINYINT GENERATED ALWAYS AS (CASE WHEN released_at IS NULL THEN 1 ELSE NULL END) VIRTUAL,
   assignment_type VARCHAR(64) NOT NULL,
   assigned_by BIGINT UNSIGNED NOT NULL,
   assignment_batch_id BIGINT UNSIGNED NULL,
   transfer_reference VARCHAR(120) NULL,
   release_reference VARCHAR(120) NULL,
   created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  UNIQUE KEY uq_coh_single_active_owner (case_id, active_period_guard),
   KEY idx_ownership_interval (case_id, assigned_at, released_at),
   KEY idx_ownership_owner (owner_id, released_at),
   CONSTRAINT fk_own_case FOREIGN KEY (case_id) REFERENCES cases(id) ON DELETE CASCADE,
@@ -342,7 +348,19 @@ CREATE TABLE IF NOT EXISTS allocation_batch_items (
   status VARCHAR(32) NOT NULL DEFAULT 'ASSIGNED',
   error_message TEXT NULL,
   created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
-  CONSTRAINT fk_abi_batch FOREIGN KEY (batch_id) REFERENCES allocation_batches(id) ON DELETE CASCADE
+  CONSTRAINT fk_abi_batch FOREIGN KEY (batch_id) REFERENCES allocation_batches(id) ON DELETE CASCADE,
+  CONSTRAINT fk_abi_case FOREIGN KEY (case_id) REFERENCES cases(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS allocation_batch_errors (
+  id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  batch_id BIGINT UNSIGNED NOT NULL,
+  row_number INT NULL,
+  agreement_id VARCHAR(120) NULL,
+  error_message TEXT NOT NULL,
+  raw_json JSON NULL,
+  created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  CONSTRAINT fk_abe_batch FOREIGN KEY (batch_id) REFERENCES allocation_batches(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS allocation_executives (
@@ -395,7 +413,17 @@ CREATE TABLE IF NOT EXISTS payment_upload_batches (
   total_rows INT NOT NULL DEFAULT 0,
   valid_rows INT NOT NULL DEFAULT 0,
   error_rows INT NOT NULL DEFAULT 0,
+  status ENUM('PARSED', 'VALIDATED', 'COMMITTED', 'FAILED') NOT NULL DEFAULT 'COMMITTED',
+  mapping_json JSON NULL,
   created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS payment_upload_staged_rows (
+  id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  upload_batch_id BIGINT UNSIGNED NOT NULL,
+  row_number INT NOT NULL,
+  raw_row_json JSON NOT NULL,
+  CONSTRAINT fk_pusr_batch FOREIGN KEY (upload_batch_id) REFERENCES payment_upload_batches(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS payment_transactions (
@@ -416,7 +444,9 @@ CREATE TABLE IF NOT EXISTS payment_transactions (
   attribution_status ENUM('ATTRIBUTED', 'UNATTRIBUTED_EXCEPTION', 'AMBIGUOUS') NOT NULL DEFAULT 'UNATTRIBUTED_EXCEPTION',
   upload_batch_id BIGINT UNSIGNED NULL,
   created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
-  UNIQUE KEY uq_payment_source (organization_id, client_id, source_reference)
+  UNIQUE KEY uq_payment_source (organization_id, client_id, source_reference),
+  KEY idx_pt_case_decision (case_id, decision, payment_type),
+  CONSTRAINT fk_pt_case FOREIGN KEY (case_id) REFERENCES cases(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS payment_attributions (
@@ -425,7 +455,8 @@ CREATE TABLE IF NOT EXISTS payment_attributions (
   attributed_owner_id BIGINT UNSIGNED NULL,
   ownership_history_id BIGINT UNSIGNED NULL,
   attribution_status VARCHAR(64) NOT NULL,
-  resolved_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)
+  resolved_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  CONSTRAINT fk_pa_tx FOREIGN KEY (payment_transaction_id) REFERENCES payment_transactions(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS payment_reversals (
@@ -435,7 +466,8 @@ CREATE TABLE IF NOT EXISTS payment_reversals (
   amount DECIMAL(15,2) NOT NULL,
   reason TEXT NOT NULL,
   reversed_by BIGINT UNSIGNED NOT NULL,
-  reversed_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)
+  reversed_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  CONSTRAINT fk_pr_tx FOREIGN KEY (payment_transaction_id) REFERENCES payment_transactions(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS payment_decisions (
@@ -445,7 +477,8 @@ CREATE TABLE IF NOT EXISTS payment_decisions (
   new_decision VARCHAR(32) NOT NULL,
   decision_maker_id BIGINT UNSIGNED NOT NULL,
   remarks TEXT NULL,
-  decided_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)
+  decided_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  CONSTRAINT fk_pd_tx FOREIGN KEY (payment_transaction_id) REFERENCES payment_transactions(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS payment_import_errors (
@@ -453,7 +486,8 @@ CREATE TABLE IF NOT EXISTS payment_import_errors (
   upload_batch_id BIGINT UNSIGNED NOT NULL,
   row_number INT NOT NULL,
   raw_row_json JSON NOT NULL,
-  error_message VARCHAR(255) NOT NULL
+  error_message VARCHAR(255) NOT NULL,
+  CONSTRAINT fk_pie_batch FOREIGN KEY (upload_batch_id) REFERENCES payment_upload_batches(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS case_settlements (
@@ -463,7 +497,24 @@ CREATE TABLE IF NOT EXISTS case_settlements (
   case_id BIGINT UNSIGNED NOT NULL UNIQUE,
   confirmed_by BIGINT UNSIGNED NOT NULL,
   confirmed_at DATETIME(3) NOT NULL,
-  remarks TEXT NULL
+  remarks TEXT NULL,
+  CONSTRAINT fk_cs_case FOREIGN KEY (case_id) REFERENCES cases(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS case_settlement_events (
+  id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  organization_id BIGINT UNSIGNED NOT NULL,
+  client_id BIGINT UNSIGNED NOT NULL,
+  case_id BIGINT UNSIGNED NOT NULL,
+  old_settlement_status VARCHAR(40) NOT NULL,
+  new_settlement_status VARCHAR(40) NOT NULL,
+  old_case_status VARCHAR(64) NULL,
+  new_case_status VARCHAR(64) NULL,
+  actor_id BIGINT UNSIGNED NOT NULL,
+  reason TEXT NOT NULL,
+  payment_transaction_id BIGINT UNSIGNED NULL,
+  created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  CONSTRAINT fk_cse_case FOREIGN KEY (case_id) REFERENCES cases(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS rollback_cases (
@@ -477,7 +528,8 @@ CREATE TABLE IF NOT EXISTS rollback_cases (
   remarks TEXT NULL,
   assigned_at DATETIME(3) NULL,
   closed_at DATETIME(3) NULL,
-  created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)
+  created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  CONSTRAINT fk_rc_case FOREIGN KEY (case_id) REFERENCES cases(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS rollback_assignments (
@@ -485,7 +537,8 @@ CREATE TABLE IF NOT EXISTS rollback_assignments (
   rollback_case_id BIGINT UNSIGNED NOT NULL,
   executive_id BIGINT UNSIGNED NOT NULL,
   assigned_by BIGINT UNSIGNED NOT NULL,
-  assigned_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)
+  assigned_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  CONSTRAINT fk_ra_rc FOREIGN KEY (rollback_case_id) REFERENCES rollback_cases(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS rollback_history (
@@ -494,7 +547,8 @@ CREATE TABLE IF NOT EXISTS rollback_history (
   action VARCHAR(80) NOT NULL,
   actor_id BIGINT UNSIGNED NOT NULL,
   remarks TEXT NULL,
-  created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3)
+  created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  CONSTRAINT fk_rh_rc FOREIGN KEY (rollback_case_id) REFERENCES rollback_cases(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- 6. Import/Export & Settings
@@ -575,4 +629,18 @@ CREATE TABLE IF NOT EXISTS executive_capacity_settings (
   eligible_buckets_json JSON NULL,
   updated_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
   CONSTRAINT fk_ecs_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS saved_filters (
+  id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  organization_id BIGINT UNSIGNED NOT NULL,
+  user_id BIGINT UNSIGNED NOT NULL,
+  client_id BIGINT UNSIGNED NULL,
+  scope VARCHAR(40) NOT NULL DEFAULT 'CASES',
+  name VARCHAR(120) NOT NULL,
+  filters_json JSON NOT NULL,
+  created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  updated_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+  KEY idx_saved_filters_user (organization_id, user_id, scope),
+  CONSTRAINT fk_sf_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

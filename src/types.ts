@@ -61,6 +61,7 @@ export interface CaseRecord {
   owner_email: string | null;
   case_status: string;
   settlement_status: string;
+  settlement_discrepancy_flag?: number;
   is_locked: number;
   case_age_days: number;
   version: number;
@@ -70,6 +71,74 @@ export interface CaseRecord {
   created_at: string;
   updated_at: string;
 }
+
+export interface CaseNote {
+  id: number;
+  case_id: number;
+  author_id: number;
+  author_name: string;
+  author_role: string;
+  note_text: string;
+  is_internal: number;
+  created_at: string;
+}
+
+export interface CaseDocument {
+  id: number;
+  case_id: number;
+  file_name: string;
+  mime_type: string;
+  size_bytes: number;
+  uploaded_by: number;
+  uploaded_by_name: string;
+  created_at: string;
+}
+
+export interface SavedFilter {
+  id: number;
+  name: string;
+  scope: string;
+  filter_json: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface MgmtFilters {
+  assignedState: string;
+  bucket: string;
+  city: string;
+  executiveId: string;
+  paidState: string;
+}
+
+export interface CaseFilterState {
+  assignedState?: string;
+  bucket?: string;
+  city?: string;
+  ownerId?: string;
+  paidState?: string;
+  search?: string;
+  agreementIds?: string[];
+}
+
+export type AllocationMethod =
+  | 'EQUAL'
+  | 'ROUND_ROBIN'
+  | 'ABC_RATIO'
+  | 'LOWER_MIDDLE_UPPER'
+  | 'POS_BALANCED'
+  | 'WEIGHTED'
+  | 'RANDOM_SHUFFLE'
+  | 'BUCKET_WISE'
+  | 'CITY_WISE'
+  | 'CAPACITY_BASED'
+  | 'CUSTOM'
+  | 'HYBRID';
+
+export type AllocationRemainderRule =
+  | 'LARGEST_REMAINDER'
+  | 'ROUND_ROBIN'
+  | 'FIRST_EXEC'
+  | 'HIGHEST_WEIGHT';
 
 export interface ManagementDashboardData {
   kpis: {
@@ -81,6 +150,11 @@ export interface ManagementDashboardData {
     unassignedPosPaise: number;
     paidCases: number;
     paidPosPaise: number;
+    fullySettledCases?: number;
+    fullySettledPosPaise?: number;
+    partiallyPaidCases?: number;
+    partiallyPaidPosPaise?: number;
+    discrepancyCasesCount?: number;
     unpaidCases: number;
     unpaidPosPaise: number;
     pendingSettlementReviewCases: number;
@@ -90,6 +164,8 @@ export interface ManagementDashboardData {
     releaseRequestsCount: number;
     rollbackCases: number;
     rollbackPosPaise: number;
+    restrictedCases: number;
+    restrictedPosPaise: number;
     totalDacPaise: number;
     totalEcsPaise: number;
     totalSpecialPaise: number;
@@ -111,9 +187,12 @@ export interface ManagementDashboardData {
     totalPosPaise: number;
     paidCases: number;
     paidPosPaise: number;
+    partiallyPaidCases?: number;
+    partiallyPaidPosPaise?: number;
     unpaidCases: number;
     unpaidPosPaise: number;
     pendingReviewCases: number;
+    pendingReviewPosPaise?: number;
   }>;
   recentBatches: Array<{
     id: number;

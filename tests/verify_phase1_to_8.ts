@@ -357,8 +357,15 @@ test('3. Payment Timestamp Parsing, Multi-Owner Historical Attribution, DAC/ECS/
     `AGR-1001,REF-BAD-AMT,-50.00,DAC,${p2Dt.date},${p2Dt.time}`,
   ].join('\n');
 
+  const fdPayStrict = new FormData();
+  fdPayStrict.append('clientId', String(clientAId));
+  fdPayStrict.append('file', new Blob([payCsv], { type: 'text/csv' }), 'payments_strict.csv');
+  const strictReject = await api('POST', '/api/v1/payments/upload', mgmtToken, fdPayStrict);
+  assert.equal(strictReject.status, 400);
+
   const fdPay = new FormData();
   fdPay.append('clientId', String(clientAId));
+  fdPay.append('skipErrors', 'true');
   fdPay.append('file', new Blob([payCsv], { type: 'text/csv' }), 'payments.csv');
   const upRes = await api('POST', '/api/v1/payments/upload', mgmtToken, fdPay);
   assert.equal(upRes.status, 201);
@@ -401,10 +408,10 @@ test('3. Payment Timestamp Parsing, Multi-Owner Historical Attribution, DAC/ECS/
   }
   await api('POST', `/api/v1/payments/${tx5.id}/decision`, mgmtToken, { decision: 'UNPAID' });
 
-  // Partial payment must NEVER auto-set case_status = 'Already Paid'
+  // Partial payment must NEVER auto-set case_status = 'Closed Settled' or 'Already Paid'
   const c1PreSettle = db.prepare('SELECT case_status, settlement_status FROM cases WHERE id = ?').get(c1.id) as any;
   assert.equal(c1PreSettle.case_status, 'Active');
-  assert.equal(c1PreSettle.settlement_status, 'Partial Payment');
+  assert.equal(c1PreSettle.settlement_status, 'PARTIALLY_PAID');
 
   // Reversal test: reverse tx4 SPECIAL and confirm DAC totals unaffected
   const rev = await api('POST', `/api/v1/payments/${tx4.id}/reverse`, mgmtToken, {
@@ -412,14 +419,15 @@ test('3. Payment Timestamp Parsing, Multi-Owner Historical Attribution, DAC/ECS/
   });
   assert.equal(rev.status, 200);
 
-  // Confirm Full Settlement -> Already Paid + locked
+  // Confirm Full Settlement -> Closed Settled + FULLY_SETTLED + locked
   const settle = await api('POST', '/api/v1/payments/settlements/confirm', mgmtToken, {
     caseId: c1.id,
     remarks: 'Confirmed full closure',
   });
   assert.equal(settle.status, 200);
   const c1Settled = db.prepare('SELECT case_status, settlement_status, is_locked FROM cases WHERE id = ?').get(c1.id) as any;
-  assert.equal(c1Settled.case_status, 'Already Paid');
+  assert.equal(c1Settled.case_status, 'Closed Settled');
+  assert.equal(c1Settled.settlement_status, 'FULLY_SETTLED');
   assert.equal(c1Settled.is_locked, 1);
 
   // Assign Rollback on settled case -> must preserve original DAC credit for Emp A & Emp B
@@ -541,8 +549,14 @@ test('6. Reporting & POS Non-Double-Counting Reconciliation', async () => {
   assert.equal(k.totalPosPaise, 530000_00); // Exact unique sum — NOT 5x multiplied!
   assert.equal(k.assignedCases + k.unassignedCases, k.totalCases);
   assert.equal(k.assignedPosPaise + k.unassignedPosPaise, k.totalPosPaise);
-  assert.equal(k.paidCases + k.unpaidCases, k.totalCases);
-  assert.equal(k.paidPosPaise + k.unpaidPosPaise, k.totalPosPaise);
+  assert.equal(
+    k.fullySettledCases + k.partiallyPaidCases + k.pendingSettlementReviewCases + k.unpaidCases,
+    k.totalCases
+  );
+  assert.equal(
+    k.fullySettledPosPaise + k.partiallyPaidPosPaise + k.pendingSettlementReviewPosPaise + k.unpaidPosPaise,
+    k.totalPosPaise
+  );
   assert.equal(k.totalDacPaise, 25000_00); // 10k + 15k Paid DAC only
   assert.equal(k.totalEcsPaise, 5000_00);
   assert.equal(k.totalSpecialPaise, 0); // Reversed
