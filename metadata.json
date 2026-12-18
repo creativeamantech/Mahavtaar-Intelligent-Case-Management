@@ -1,0 +1,6 @@
+{
+  "name": "Mahavtaar Intelligent Case Manager",
+  "description": "Production-grade Case Management, Immutable Ownership, and Smart Collection Allocation platform for Mahavtaar Enterprises.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
